@@ -2,11 +2,10 @@ package promptr
 
 import (
 	"context"
-	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	. "github.com/smartystreets/goconvey/convey"
 )
@@ -109,7 +108,7 @@ func TestRunToolsHandlerErrorRecovers(t *testing.T) {
 		}}
 		failing := Tool{
 			Def:    ToolDef{Name: "boom"},
-			Invoke: func(_ context.Context, _ string) (string, error) { return "", errors.New("kaboom") },
+			Invoke: func(_ context.Context, _ string) (string, error) { return "", errKaboom },
 		}
 
 		Convey("When RunTools dispatches it", func() {
@@ -234,7 +233,11 @@ func TestRunToolsSequentialByDefault(t *testing.T) {
 					break
 				}
 			}
-			time.Sleep(5 * time.Millisecond)
+			// Yield, so that a concurrent dispatch would start the other
+			// call while this one is still running.
+			for range 100 {
+				runtime.Gosched()
+			}
 			atomic.AddInt32(&cur, -1)
 			return "{}", nil
 		}}

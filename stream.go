@@ -35,7 +35,7 @@ type Partial[T any] struct {
 func ExtractStream[T any](ctx context.Context, p Provider, prompt string, opts Options) (<-chan Partial[T], error) {
 	msgs := make([]Message, 0, 2)
 	if opts.System != "" {
-		msgs = append(msgs, Message{Role: "system", Content: opts.System})
+		msgs = append(msgs, Message{Role: roleSystem, Content: opts.System})
 	}
 	msgs = append(msgs, opts.userMessage(prompt))
 

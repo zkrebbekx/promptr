@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
+
 	"github.com/zkrebbekx/promptr"
 )
 
@@ -19,11 +20,11 @@ func TestComplete(t *testing.T) {
 		var gotKeyHeader string
 		var gotURL string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gotKeyHeader = r.Header.Get("x-goog-api-key")
+			gotKeyHeader = r.Header.Get("X-Goog-Api-Key")
 			gotURL = r.URL.String()
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &gotReq)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"candidates":[{"content":{"parts":[{"text":"hel"},{"text":"lo"}]}}]}`)
 		}))
 		defer srv.Close()
@@ -89,7 +90,7 @@ func TestCompleteTools(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &gotReq)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"candidates":[{"content":{"parts":[{"functionCall":{"name":"GetWeather","args":{"city":"Oslo"}}}]}}]}`)
 		}))
 		defer srv.Close()
@@ -125,7 +126,7 @@ func TestCompleteTools(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &raw)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"candidates":[{"content":{"parts":[{"text":"done"}]}}]}`)
 		}))
 		defer srv.Close()
@@ -142,15 +143,15 @@ func TestCompleteTools(t *testing.T) {
 			So(reply.Text, ShouldEqual, "done")
 
 			Convey("Then the wire carries a functionCall (model) and a named functionResponse (user)", func() {
-				contents := raw["contents"].([]any)
+				contents := as[[]any](raw["contents"])
 				So(contents, ShouldHaveLength, 3)
-				model := contents[1].(map[string]any)
+				model := as[map[string]any](contents[1])
 				So(model["role"], ShouldEqual, "model")
-				modelPart := model["parts"].([]any)[0].(map[string]any)
+				modelPart := as[map[string]any](as[[]any](model["parts"])[0])
 				So(modelPart["functionCall"], ShouldNotBeNil)
-				result := contents[2].(map[string]any)
+				result := as[map[string]any](contents[2])
 				So(result["role"], ShouldEqual, "user")
-				fr := result["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)
+				fr := as[map[string]any](as[map[string]any](as[[]any](result["parts"])[0])["functionResponse"])
 				So(fr["name"], ShouldEqual, "GetWeather") // recovered by ID->name
 				So(fr["response"], ShouldNotBeNil)
 			})

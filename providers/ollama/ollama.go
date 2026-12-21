@@ -6,19 +6,24 @@
 package ollama
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/zkrebbekx/promptr"
+	"github.com/zkrebbekx/promptr/internal/wire"
 )
 
-const defaultBaseURL = "http://localhost:11434"
+const (
+	defaultBaseURL = "http://localhost:11434"
+	provider       = "ollama"
+	// maxBody is larger than for the hosted providers, because a local model
+	// can give a long reply.
+	maxBody = 4 << 20
+)
 
 // Client implements promptr.Provider against an Ollama server.
 type Client struct {
@@ -39,10 +44,12 @@ func New(model string) *Client {
 // apiToolCall is Ollama's OpenAI-compatible tool-call shape; Arguments is a JSON
 // object (not a string), kept raw so it round-trips through promptr unchanged.
 type apiToolCall struct {
-	Function struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments,omitempty"`
-	} `json:"function"`
+	Function apiFunctionCall `json:"function"`
+}
+
+type apiFunctionCall struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
 }
 
 type apiMsg struct {
@@ -55,12 +62,14 @@ type apiMsg struct {
 // apiTool mirrors Ollama's OpenAI-compatible tools[] entry. The parameter schema
 // is a permissive object carrying our description; coerce parses the arguments.
 type apiTool struct {
-	Type     string `json:"type"`
-	Function struct {
-		Name        string         `json:"name"`
-		Description string         `json:"description,omitempty"`
-		Parameters  map[string]any `json:"parameters,omitempty"`
-	} `json:"function"`
+	Type     string      `json:"type"`
+	Function apiFunction `json:"function"`
+}
+
+type apiFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
 }
 
 type reqBody struct {
@@ -71,49 +80,23 @@ type reqBody struct {
 }
 
 type respBody struct {
-	Message struct {
-		Content   string        `json:"content"`
-		ToolCalls []apiToolCall `json:"tool_calls"`
-	} `json:"message"`
-	Error string `json:"error"`
+	Message respMessage `json:"message"`
+	Error   string      `json:"error"`
+}
+
+type respMessage struct {
+	Content   string        `json:"content"`
+	ToolCalls []apiToolCall `json:"tool_calls"`
 }
 
 // Complete sends the conversation to /api/chat (stream=false) and returns the
 // assistant message content. Ollama accepts system/user/assistant roles as-is.
 func (c *Client) Complete(ctx context.Context, messages []promptr.Message) (string, error) {
-	body := reqBody{Model: c.Model, Messages: buildMessages(messages)}
-
-	buf, err := json.Marshal(body)
+	msg, err := c.call(ctx, &reqBody{Model: c.Model, Messages: buildMessages(messages)})
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/api/chat", bytes.NewReader(buf))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("content-type", "application/json")
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return "", err
-	}
-
-	var out respBody
-	if jerr := json.Unmarshal(raw, &out); jerr != nil {
-		return "", fmt.Errorf("ollama: decode response (%s): %w", resp.Status, jerr)
-	}
-	if resp.StatusCode != http.StatusOK || out.Error != "" {
-		if out.Error != "" {
-			return "", fmt.Errorf("ollama: %s: %s", resp.Status, out.Error)
-		}
-		return "", fmt.Errorf("ollama: %s", resp.Status)
-	}
-	return out.Message.Content, nil
+	return msg.Content, nil
 }
 
 // buildMessages maps promptr messages to Ollama's chat messages. System/user/
@@ -156,63 +139,50 @@ func toolNameByID(messages []promptr.Message) map[string]string {
 	return m
 }
 
-// CompleteTools sends the conversation plus the available tools to /api/chat and
-// returns either the model's final text or the tool calls it wants run. It
+// CompleteTools sends the conversation plus the available tools and returns
+// either the model's final text or the tool calls it wants run. It
 // implements promptr.ToolProvider; the runtime's agent loop drives the dispatch.
 func (c *Client) CompleteTools(ctx context.Context, messages []promptr.Message, tools []promptr.ToolDef) (promptr.Reply, error) {
 	body := reqBody{Model: c.Model, Messages: buildMessages(messages)}
 	for _, d := range tools {
-		var t apiTool
-		t.Type = "function"
-		t.Function.Name = d.Name
-		t.Function.Description = d.Description
-		t.Function.Parameters = map[string]any{"type": "object", "description": d.Params}
-		body.Tools = append(body.Tools, t)
+		body.Tools = append(body.Tools, apiTool{Type: "function", Function: apiFunction{
+			Name:        d.Name,
+			Description: d.Description,
+			Parameters:  map[string]any{"type": "object", "description": d.Params},
+		}})
 	}
-
-	buf, err := json.Marshal(body)
+	msg, err := c.call(ctx, &body)
 	if err != nil {
 		return promptr.Reply{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/api/chat", bytes.NewReader(buf))
-	if err != nil {
-		return promptr.Reply{}, err
-	}
-	req.Header.Set("content-type", "application/json")
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return promptr.Reply{}, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return promptr.Reply{}, err
-	}
-
-	var out respBody
-	if jerr := json.Unmarshal(raw, &out); jerr != nil {
-		return promptr.Reply{}, fmt.Errorf("ollama: decode response (%s): %w", resp.Status, jerr)
-	}
-	if resp.StatusCode != http.StatusOK || out.Error != "" {
-		if out.Error != "" {
-			return promptr.Reply{}, fmt.Errorf("ollama: %s: %s", resp.Status, out.Error)
-		}
-		return promptr.Reply{}, fmt.Errorf("ollama: %s", resp.Status)
-	}
-
-	if len(out.Message.ToolCalls) > 0 {
-		calls := make([]promptr.ToolCall, len(out.Message.ToolCalls))
-		for i, tc := range out.Message.ToolCalls {
+	if len(msg.ToolCalls) > 0 {
+		calls := make([]promptr.ToolCall, len(msg.ToolCalls))
+		for i, tc := range msg.ToolCalls {
 			calls[i] = promptr.ToolCall{
-				ID:        fmt.Sprintf("%s-%d", tc.Function.Name, i),
+				ID:        tc.Function.Name + "-" + strconv.Itoa(i),
 				Name:      tc.Function.Name,
 				Arguments: string(tc.Function.Arguments),
 			}
 		}
 		return promptr.Reply{Calls: calls}, nil
 	}
-	return promptr.Reply{Text: out.Message.Content}, nil
+	return promptr.Reply{Text: msg.Content}, nil
+}
+
+// call sends body to /api/chat and returns the assistant message. Ollama can
+// report an error in the body of a 200 OK response, so an error field gives an
+// error for each status.
+func (c *Client) call(ctx context.Context, body *reqBody) (respMessage, error) {
+	req := &wire.Request{Provider: provider, Client: c.httpClient(), URL: c.baseURL() + "/api/chat", Body: body}
+	var out respBody
+	st, err := req.Call(ctx, maxBody, &out)
+	if err != nil {
+		return respMessage{}, err
+	}
+	if st.Code != http.StatusOK || out.Error != "" {
+		return respMessage{}, req.Error(st, out.Error)
+	}
+	return out.Message, nil
 }
 
 func (c *Client) baseURL() string {

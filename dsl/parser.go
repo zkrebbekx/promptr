@@ -1,9 +1,19 @@
 package dsl
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/zkrebbekx/promptr/internal/xerr"
 )
+
+// ErrSyntax is the kind of error that Parse returns for source that does not
+// parse. Test for it with errors.Is. The text of the error lists each problem.
+var ErrSyntax = errors.New("dsl: syntax error")
+
+// keyDescription is the body key of a description.
+const keyDescription = "description"
 
 // Parse lexes and parses .promptr source into a File AST. Parse errors are
 // collected and returned together; a partial AST is still returned so callers
@@ -21,7 +31,7 @@ func Parse(src string) (*File, error) {
 	p := &parser{toks: toks}
 	f := p.parseFile()
 	if len(p.errs) > 0 {
-		return f, fmt.Errorf("%s", strings.Join(p.errs, "; "))
+		return f, xerr.New(ErrSyntax, "%s", strings.Join(p.errs, "; "))
 	}
 	return f, nil
 }
@@ -56,9 +66,9 @@ func (p *parser) errf(t token, format string, args ...any) {
 	p.errs = append(p.errs, fmt.Sprintf("line %d: %s", t.line, fmt.Sprintf(format, args...)))
 }
 
-// accept consumes and returns true if the current token is of kind k.
-func (p *parser) accept(k tokenKind) bool {
-	if p.cur().kind == k {
+// acceptComma consumes the current token and returns true when it is a comma.
+func (p *parser) acceptComma() bool {
+	if p.cur().kind == tComma {
 		p.advance()
 		return true
 	}
@@ -121,7 +131,7 @@ func (p *parser) parseEnum() EnumDecl {
 		}
 		d.Members = append(d.Members, m.text)
 		p.advance()
-		p.accept(tComma)
+		p.acceptComma()
 	}
 	p.expect(tRBrace, "'}'")
 	return d
@@ -144,7 +154,7 @@ func (p *parser) parseClass() ClassDecl {
 		fld := FieldDecl{Name: fn.text, Type: typ, Line: fn.line}
 		p.parseFieldAttrs(&fld)
 		d.Fields = append(d.Fields, fld)
-		p.accept(tComma)
+		p.acceptComma()
 	}
 	p.expect(tRBrace, "'}'")
 	return d
@@ -159,7 +169,7 @@ func (p *parser) parseFieldAttrs(fld *FieldDecl) {
 		av := p.expect(tString, "attribute argument (string)")
 		p.expect(tRParen, "')'")
 		switch an.text {
-		case "description":
+		case keyDescription:
 			fld.Desc = av.text
 		case "alias":
 			fld.Alias = av.text
@@ -271,7 +281,7 @@ func (p *parser) parseIdentList() []string {
 	for p.cur().kind != tRBracket && p.cur().kind != tEOF {
 		id := p.expect(tIdent, "client name")
 		out = append(out, id.text)
-		if !p.accept(tComma) {
+		if !p.acceptComma() {
 			break
 		}
 	}
@@ -295,17 +305,7 @@ func (p *parser) parseFunc() FuncDecl {
 	kw := p.advance() // function
 	name := p.expect(tIdent, "function name")
 	d := FuncDecl{Name: name.text, Line: kw.line}
-	p.expect(tLParen, "'('")
-	for p.cur().kind != tRParen && p.cur().kind != tEOF {
-		pn := p.expect(tIdent, "parameter name")
-		p.expect(tColon, "':'")
-		pt := p.parseTypeRef()
-		d.Params = append(d.Params, Param{Name: pn.text, Type: pt})
-		if !p.accept(tComma) {
-			break
-		}
-	}
-	p.expect(tRParen, "')'")
+	d.Params = p.parseParams()
 	p.expect(tArrow, "'->'")
 	if p.cur().kind == tIdent && p.cur().text == "stream" {
 		p.advance()
@@ -321,33 +321,55 @@ func (p *parser) parseFunc() FuncDecl {
 			continue
 		}
 		p.advance()
-		switch key.text {
-		case "client":
-			d.Client = p.expect(tIdent, "client name").text
-		case "tools":
-			d.Tools = p.parseIdentList()
-		case "description":
-			t := p.cur()
-			if t.kind == tString || t.kind == tRawString {
-				d.Description = t.text
-				p.advance()
-			} else {
-				p.errf(t, "expected description string")
-			}
-		case "prompt":
-			t := p.cur()
-			if t.kind == tRawString || t.kind == tString {
-				d.Prompt = t.text
-				p.advance()
-			} else {
-				p.errf(t, "expected prompt template")
-			}
-		default:
-			p.errf(key, "unknown function body key %q", key.text)
-		}
+		p.parseFuncKey(&d, key)
 	}
 	p.expect(tRBrace, "'}'")
 	return d
+}
+
+// parseFuncKey reads the value of one key of a function body into d.
+func (p *parser) parseFuncKey(d *FuncDecl, key token) {
+	switch key.text {
+	case "client":
+		d.Client = p.expect(tIdent, "client name").text
+	case "tools":
+		d.Tools = p.parseIdentList()
+	case keyDescription:
+		d.Description = p.parseText("description string")
+	case "prompt":
+		d.Prompt = p.parseText("prompt template")
+	default:
+		p.errf(key, "unknown function body key %q", key.text)
+	}
+}
+
+// parseText reads a string or raw-string token and returns its text. For any
+// other token it reports "expected <what>" and returns "".
+func (p *parser) parseText(what string) string {
+	t := p.cur()
+	if t.kind != tString && t.kind != tRawString {
+		p.errf(t, "expected %s", what)
+		return ""
+	}
+	p.advance()
+	return t.text
+}
+
+// parseParams reads a parenthesized parameter list `(name: Type, ...)`.
+func (p *parser) parseParams() []Param {
+	var params []Param
+	p.expect(tLParen, "'('")
+	for p.cur().kind != tRParen && p.cur().kind != tEOF {
+		pn := p.expect(tIdent, "parameter name")
+		p.expect(tColon, "':'")
+		pt := p.parseTypeRef()
+		params = append(params, Param{Name: pn.text, Type: pt})
+		if !p.acceptComma() {
+			break
+		}
+	}
+	p.expect(tRParen, "')'")
+	return params
 }
 
 // parseTool reads `tool Name(params) -> Ret { description "..." }`. It mirrors
@@ -356,17 +378,7 @@ func (p *parser) parseTool() ToolDecl {
 	kw := p.advance() // tool
 	name := p.expect(tIdent, "tool name")
 	d := ToolDecl{Name: name.text, Line: kw.line}
-	p.expect(tLParen, "'('")
-	for p.cur().kind != tRParen && p.cur().kind != tEOF {
-		pn := p.expect(tIdent, "parameter name")
-		p.expect(tColon, "':'")
-		pt := p.parseTypeRef()
-		d.Params = append(d.Params, Param{Name: pn.text, Type: pt})
-		if !p.accept(tComma) {
-			break
-		}
-	}
-	p.expect(tRParen, "')'")
+	d.Params = p.parseParams()
 	p.expect(tArrow, "'->'")
 	d.Ret = p.parseTypeRef()
 	p.expect(tLBrace, "'{'")
@@ -379,7 +391,7 @@ func (p *parser) parseTool() ToolDecl {
 		}
 		p.advance()
 		switch key.text {
-		case "description":
+		case keyDescription:
 			t := p.cur()
 			if t.kind == tRawString || t.kind == tString {
 				d.Description = t.text
@@ -430,15 +442,13 @@ func (p *parser) parseKVBlock(dst map[string]string, order []string) []string {
 	for p.cur().kind != tRBrace && p.cur().kind != tEOF {
 		k := p.expect(tIdent, "name")
 		v := p.cur()
-		switch v.kind {
-		case tString, tRawString, tIdent, tNumber:
+		if v.kind == tString || v.kind == tRawString || v.kind == tIdent || v.kind == tNumber {
 			dst[k.text] = v.text
 			order = append(order, k.text)
-			p.advance()
-		default:
+		} else {
 			p.errf(v, "expected a value")
-			p.advance()
 		}
+		p.advance()
 	}
 	p.expect(tRBrace, "'}'")
 	return order

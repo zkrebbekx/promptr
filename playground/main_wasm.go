@@ -21,10 +21,17 @@ import (
 	"github.com/zkrebbekx/promptr/dsl"
 )
 
+// keyErr is the result key of an error message, and msgNoInput the message
+// for a call without input.
+const (
+	keyErr     = "err"
+	msgNoInput = "no input"
+)
+
 func generate(_ js.Value, args []js.Value) any {
-	res := map[string]any{"go": "", "tests": "", "err": ""}
+	res := map[string]any{"go": "", "tests": "", keyErr: ""}
 	if len(args) < 1 {
-		res["err"] = "no input"
+		res[keyErr] = msgNoInput
 		return js.ValueOf(res)
 	}
 	f, perr := dsl.Parse(args[0].String())
@@ -37,22 +44,22 @@ func generate(_ js.Value, args []js.Value) any {
 	}
 	switch {
 	case perr != nil:
-		res["err"] = perr.Error()
+		res[keyErr] = perr.Error()
 	case gerr != nil:
-		res["err"] = gerr.Error()
+		res[keyErr] = gerr.Error()
 	}
 	return js.ValueOf(res)
 }
 
 func format(_ js.Value, args []js.Value) any {
-	res := map[string]any{"src": "", "err": ""}
+	res := map[string]any{"src": "", keyErr: ""}
 	if len(args) < 1 {
-		res["err"] = "no input"
+		res[keyErr] = msgNoInput
 		return js.ValueOf(res)
 	}
 	out, err := dsl.Format(args[0].String())
 	if err != nil {
-		res["err"] = err.Error()
+		res[keyErr] = err.Error()
 		return js.ValueOf(res)
 	}
 	res["src"] = out
@@ -60,52 +67,52 @@ func format(_ js.Value, args []js.Value) any {
 }
 
 func parse(_ js.Value, args []js.Value) any {
-	res := map[string]any{"json": "", "err": ""}
+	res := map[string]any{"json": "", keyErr: ""}
 	if len(args) < 1 {
-		res["err"] = "no input"
+		res[keyErr] = msgNoInput
 		return js.ValueOf(res)
 	}
-	raw := args[0].String()
-
-	// When the schema source is supplied (the second arg) and declares a class to
-	// align to, coerce the messy input into that schema's reflect.Type. This is
-	// what snaps differently-cased / -separated model keys (userName, Email-Addr)
-	// onto the declared fields and converts loose scalars to the declared types.
-	// Without a usable schema — empty, unparsable, or class-less — fall back to a
-	// generic tolerant parse so the pane still works while the schema is edited.
+	var v any
+	var err error
 	if len(args) >= 2 {
-		if f, perr := dsl.Parse(args[1].String()); perr == nil {
-			// A union return has no single schema to coerce into; resolve the
-			// messy reply into whichever variant best fits its shape (so an
-			// Escalate-shaped reply lands as Escalate, not the first variant).
-			if uts, ok := codegen.UnionTypes(f); ok {
-				v, _, err := coerce.NewUnionTypes(uts...).Resolve(raw)
-				if err != nil {
-					res["err"] = err.Error()
-				}
-				b, _ := json.MarshalIndent(v, "", "  ")
-				res["json"] = string(b)
-				return js.ValueOf(res)
-			}
-			if t, ok := codegen.TargetType(f); ok {
-				v, err := coerce.Value(raw, t)
-				if err != nil {
-					res["err"] = err.Error()
-				}
-				b, _ := json.MarshalIndent(v, "", "  ")
-				res["json"] = string(b)
-				return js.ValueOf(res)
-			}
-		}
+		v, err = coerceToSchema(args[0].String(), args[1].String())
+	} else {
+		v, err = coerce.Into[any](args[0].String())
 	}
-
-	v, err := coerce.Into[any](raw)
 	if err != nil {
-		res["err"] = err.Error()
+		res[keyErr] = err.Error()
 	}
-	b, _ := json.MarshalIndent(v, "", "  ")
+	b, merr := json.MarshalIndent(v, "", "  ")
+	if merr != nil {
+		res[keyErr] = merr.Error()
+		return js.ValueOf(res)
+	}
 	res["json"] = string(b)
 	return js.ValueOf(res)
+}
+
+// coerceToSchema coerces the messy input raw into the schema that the source
+// schema declares. This snaps differently-cased or -separated model keys
+// (userName, Email-Addr) onto the declared fields and converts loose scalars
+// to the declared types. Without a usable schema (empty, unparsable or
+// class-less), it falls back to a generic tolerant parse, so the pane still
+// works while the schema is edited.
+func coerceToSchema(raw, schema string) (any, error) {
+	f, perr := dsl.Parse(schema)
+	if perr != nil {
+		return coerce.Into[any](raw)
+	}
+	// A union return has no single schema to coerce into; resolve the messy
+	// reply into whichever variant best fits its shape (so an Escalate-shaped
+	// reply lands as Escalate, not the first variant).
+	if uts, ok := codegen.UnionTypes(f); ok {
+		v, _, err := coerce.NewUnionTypes(uts...).Resolve(raw)
+		return v, err
+	}
+	if t, ok := codegen.TargetType(f); ok {
+		return coerce.Value(raw, t)
+	}
+	return coerce.Into[any](raw)
 }
 
 func main() {

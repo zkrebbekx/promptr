@@ -26,14 +26,14 @@ func (e *Error) Error() string {
 // cue to re-ask the model.
 func Into[T any](raw string) (T, error) {
 	var out T
-	t := reflect.TypeOf((*T)(nil)).Elem()
+	t := reflect.TypeFor[T]()
 	n, _ := parseTolerant(raw)
 	rv, err := coerceNode(n, t)
 	if err != nil {
 		return out, err
 	}
 	if rv.IsValid() {
-		out, _ = rv.Interface().(T)
+		out, _ = reflect.TypeAssert[T](rv)
 	}
 	return out, nil
 }
@@ -49,7 +49,20 @@ func Value(raw string, t reflect.Type) (any, error) {
 	return rv.Interface(), nil
 }
 
-var textUnmarshaler = reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()
+// unmarshalText parses the text of n into a new value of type t, when *t
+// implements encoding.TextUnmarshaler. It returns false when *t does not, or
+// when the text does not parse.
+func unmarshalText(n node, t reflect.Type) (reflect.Value, bool) {
+	if t.Kind() == reflect.Interface || !reflect.PointerTo(t).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
+		return reflect.Value{}, false
+	}
+	p := reflect.New(t)
+	u, ok := reflect.TypeAssert[encoding.TextUnmarshaler](p)
+	if !ok || u.UnmarshalText([]byte(n.asString())) != nil {
+		return reflect.Value{}, false
+	}
+	return p.Elem(), true
+}
 
 // coerceNode is the reflection-driven core: it walks the target type alongside
 // the parsed node, applying tolerant conversions.
@@ -66,12 +79,9 @@ func coerceNode(n node, t reflect.Type) (reflect.Value, error) {
 
 	// Types that know how to parse themselves from text (time.Time, and the
 	// fuzzy enums promptr generates) get first refusal.
-	if t.Kind() != reflect.Interface && reflect.PointerTo(t).Implements(textUnmarshaler) {
-		p := reflect.New(t)
-		if err := p.Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(n.asString())); err == nil {
-			return p.Elem(), nil
-		}
-		// fall through to default handling on failure
+	// On failure, the default handling below applies.
+	if v, ok := unmarshalText(n, t); ok {
+		return v, nil
 	}
 
 	switch t.Kind() {

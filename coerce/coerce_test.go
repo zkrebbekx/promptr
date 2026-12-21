@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zkrebbekx/promptr/coerce"
-
 	. "github.com/smartystreets/goconvey/convey"
+
+	"github.com/zkrebbekx/promptr/coerce"
 )
 
 // Severity is a string-backed enum opting into fuzzy matching via coerce.Enum.

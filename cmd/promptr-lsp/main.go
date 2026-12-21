@@ -16,6 +16,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,7 +28,7 @@ import (
 
 func main() {
 	srv := &server{out: bufio.NewWriter(os.Stdout)}
-	if err := srv.run(os.Stdin); err != nil && err != io.EOF {
+	if err := srv.run(os.Stdin); err != nil && !errors.Is(err, io.EOF) {
 		fmt.Fprintln(os.Stderr, "promptr-lsp:", err)
 		os.Exit(1)
 	}
@@ -86,7 +87,11 @@ func readMessage(br *bufio.Reader) ([]byte, error) {
 }
 
 func (s *server) write(v any) {
-	body, _ := json.Marshal(v)
+	body, err := json.Marshal(v)
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "promptr-lsp: encode message:", err)
+		return
+	}
 	_, _ = fmt.Fprintf(s.out, "Content-Length: %d\r\n\r\n", len(body))
 	_, _ = s.out.Write(body)
 	_ = s.out.Flush()
@@ -97,7 +102,11 @@ func (s *server) reply(id json.RawMessage, result any) {
 }
 
 func (s *server) notify(method string, params any) {
-	raw, _ := json.Marshal(params)
+	raw, err := json.Marshal(params)
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "promptr-lsp: encode params:", err)
+		return
+	}
 	s.write(rpcMessage{JSONRPC: "2.0", Method: method, Params: raw})
 }
 
@@ -126,19 +135,25 @@ func (s *server) handle(msg rpcMessage) bool {
 }
 
 type didOpenParams struct {
-	TextDocument struct {
-		URI  string `json:"uri"`
-		Text string `json:"text"`
-	} `json:"textDocument"`
+	TextDocument textDocumentItem `json:"textDocument"`
+}
+
+type textDocumentItem struct {
+	URI  string `json:"uri"`
+	Text string `json:"text"`
 }
 
 type didChangeParams struct {
-	TextDocument struct {
-		URI string `json:"uri"`
-	} `json:"textDocument"`
-	ContentChanges []struct {
-		Text string `json:"text"`
-	} `json:"contentChanges"`
+	TextDocument   textDocumentID  `json:"textDocument"`
+	ContentChanges []contentChange `json:"contentChanges"`
+}
+
+type textDocumentID struct {
+	URI string `json:"uri"`
+}
+
+type contentChange struct {
+	Text string `json:"text"`
 }
 
 func (s *server) publishFromParams(raw json.RawMessage, _, _ string) {
@@ -192,7 +207,7 @@ func Diagnose(text string) []lspDiagnostic {
 	out := []lspDiagnostic{}
 	f, perr := dsl.Parse(text)
 	if perr != nil {
-		for _, line := range strings.Split(perr.Error(), "; ") {
+		for line := range strings.SplitSeq(perr.Error(), "; ") {
 			ln, msg := splitLinePrefix(line)
 			out = append(out, diag(ln, msg))
 		}
@@ -205,28 +220,25 @@ func Diagnose(text string) []lspDiagnostic {
 
 // splitLinePrefix parses a "line N: message" parse error into its 1-based line
 // and bare message, falling back to line 1 when the prefix is absent.
-func splitLinePrefix(s string) (int, string) {
+func splitLinePrefix(s string) (line int, msg string) {
 	rest, ok := strings.CutPrefix(s, "line ")
 	if !ok {
 		return 1, s
 	}
-	i := strings.Index(rest, ":")
-	if i < 0 {
+	before, after, ok0 := strings.Cut(rest, ":")
+	if !ok0 {
 		return 1, s
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(rest[:i]))
+	n, err := strconv.Atoi(strings.TrimSpace(before))
 	if err != nil {
 		return 1, s
 	}
-	return n, strings.TrimSpace(rest[i+1:])
+	return n, strings.TrimSpace(after)
 }
 
 // diag builds an error diagnostic spanning the whole 1-based source line.
 func diag(line int, msg string) lspDiagnostic {
-	row := line - 1
-	if row < 0 {
-		row = 0
-	}
+	row := max(line-1, 0)
 	return lspDiagnostic{
 		Range:    lspRange{Start: lspPos{Line: row, Character: 0}, End: lspPos{Line: row, Character: 200}},
 		Severity: 1,

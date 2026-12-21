@@ -1,8 +1,20 @@
 package coerce
 
 import (
-	"fmt"
+	"errors"
 	"reflect"
+
+	"github.com/zkrebbekx/promptr/internal/xerr"
+)
+
+// The errors that Resolve and ResolveInto return. Test for them with
+// errors.Is.
+var (
+	// ErrNoUnionMatch means that no candidate type fits the output.
+	ErrNoUnionMatch = errors.New("coerce: no union candidate matched output")
+	// ErrNotUnionMember means that the candidate type that fits the output
+	// does not implement the union interface.
+	ErrNotUnionMember = errors.New("coerce: candidate does not implement the target union interface")
 )
 
 // Union resolves loosely-structured output into one of several candidate types
@@ -42,7 +54,7 @@ func (u *Union) Resolve(raw string) (any, reflect.Type, error) {
 	n, _ := parseTolerant(raw)
 	rt, ok := u.bestFit(n)
 	if !ok {
-		return nil, nil, fmt.Errorf("coerce: no union candidate matched output")
+		return nil, nil, ErrNoUnionMatch
 	}
 	rv, err := coerceNode(n, rt)
 	if err != nil {
@@ -58,22 +70,22 @@ func ResolveInto[I any](raw string, u *Union) (I, error) {
 	n, _ := parseTolerant(raw)
 	rt, ok := u.bestFit(n)
 	if !ok {
-		return zero, fmt.Errorf("coerce: no union candidate matched output")
+		return zero, ErrNoUnionMatch
 	}
 	rv, err := coerceNode(n, rt)
 	if err != nil {
 		return zero, err
 	}
-	if out, ok := rv.Interface().(I); ok {
+	if out, ok := reflect.TypeAssert[I](rv); ok {
 		return out, nil
 	}
 	// The interface may be satisfied by the pointer receiver set.
 	pv := reflect.New(rt)
 	pv.Elem().Set(rv)
-	if out, ok := pv.Interface().(I); ok {
+	if out, ok := reflect.TypeAssert[I](pv); ok {
 		return out, nil
 	}
-	return zero, fmt.Errorf("coerce: %s does not implement the target union interface", rt)
+	return zero, xerr.New(ErrNotUnionMember, "coerce: %s does not implement the target union interface", rt)
 }
 
 // bestFit chooses the candidate type whose shape most closely matches the
@@ -125,8 +137,7 @@ func (u *Union) bestFit(n node) (reflect.Type, bool) {
 // that best mutually fits the data wins.
 func scoreStruct(t reflect.Type, keys map[string]bool) float64 {
 	total, matched := 0, 0
-	for i := 0; i < t.NumField(); i++ {
-		sf := t.Field(i)
+	for sf := range t.Fields() {
 		if sf.PkgPath != "" {
 			continue
 		}

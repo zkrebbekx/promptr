@@ -13,6 +13,14 @@ import (
 	"github.com/zkrebbekx/promptr/coerce"
 )
 
+// The message roles that promptr uses.
+const (
+	roleSystem    = "system"
+	roleUser      = "user"
+	roleAssistant = "assistant"
+	roleTool      = "tool"
+)
+
 // Message is one turn in a chat-style exchange. Roles follow the usual
 // "system" / "user" / "assistant" convention; a Provider maps them to whatever
 // its backend expects.
@@ -106,24 +114,24 @@ func (o *Options) apply(opts []Option) {
 }
 
 // userMessage builds the user turn for prompt, attaching any multimodal parts.
-func (o Options) userMessage(prompt string) Message {
+func (o *Options) userMessage(prompt string) Message {
 	if len(o.UserParts) == 0 {
-		return Message{Role: "user", Content: prompt}
+		return Message{Role: roleUser, Content: prompt}
 	}
 	parts := make([]Part, 0, len(o.UserParts)+1)
 	parts = append(parts, TextPart(prompt))
 	parts = append(parts, o.UserParts...)
-	return Message{Role: "user", Content: prompt, Parts: parts}
+	return Message{Role: roleUser, Content: prompt, Parts: parts}
 }
 
-func (o Options) attempts() int {
+func (o *Options) attempts() int {
 	if o.Attempts <= 0 {
 		return 2
 	}
 	return o.Attempts
 }
 
-func (o Options) maxSteps() int {
+func (o *Options) maxSteps() int {
 	if o.MaxSteps <= 0 {
 		return 8
 	}
@@ -139,7 +147,7 @@ func Extract[T any](ctx context.Context, p Provider, prompt string, opts Options
 	var zero T
 	msgs := make([]Message, 0, 4)
 	if opts.System != "" {
-		msgs = append(msgs, Message{Role: "system", Content: opts.System})
+		msgs = append(msgs, Message{Role: roleSystem, Content: opts.System})
 	}
 	msgs = append(msgs, opts.userMessage(prompt))
 
@@ -155,8 +163,8 @@ func Extract[T any](ctx context.Context, p Provider, prompt string, opts Options
 		}
 		lastErr = ferr
 		msgs = append(msgs,
-			Message{Role: "assistant", Content: raw},
-			Message{Role: "user", Content: repair},
+			Message{Role: roleAssistant, Content: raw},
+			Message{Role: roleUser, Content: repair},
 		)
 	}
 	return zero, lastErr

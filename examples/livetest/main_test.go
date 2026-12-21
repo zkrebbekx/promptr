@@ -1,7 +1,6 @@
 package livetest
 
 import (
-	"os"
 	"testing"
 
 	"github.com/zkrebbekx/promptr/providers/fake"
@@ -16,5 +15,5 @@ func TestMain(m *testing.M) {
 	PromptrProvider = fake.New(
 		`{"title": "Server is down", "severity": "CRITICAL", "open": true, "votes": 3}`,
 	)
-	os.Exit(m.Run())
+	m.Run()
 }

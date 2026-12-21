@@ -2,7 +2,6 @@ package promptr_test
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -20,7 +19,7 @@ type flaky struct {
 func (f *flaky) Complete(context.Context, []promptr.Message) (string, error) {
 	f.calls++
 	if f.calls <= f.failN {
-		return "", errors.New("boom")
+		return "", errBoom
 	}
 	return f.reply, nil
 }
@@ -30,7 +29,7 @@ type always struct{ calls int }
 
 func (a *always) Complete(context.Context, []promptr.Message) (string, error) {
 	a.calls++
-	return "", errors.New("down")
+	return "", errDown
 }
 
 func TestRetry(t *testing.T) {
@@ -90,7 +89,7 @@ func TestRoundRobin(t *testing.T) {
 
 		Convey("When called repeatedly, calls rotate across providers", func() {
 			var got []string
-			for i := 0; i < 4; i++ {
+			for range 4 {
 				out, err := rr.Complete(context.Background(), nil)
 				So(err, ShouldBeNil)
 				got = append(got, out)

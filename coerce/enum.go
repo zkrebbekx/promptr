@@ -24,10 +24,10 @@ func membersOf(t reflect.Type) ([]string, bool) {
 		return nil, false
 	}
 	v := reflect.New(t).Elem()
-	if e, ok := v.Interface().(Enum); ok {
+	if e, ok := reflect.TypeAssert[Enum](v); ok {
 		return e.CoerceMembers(), true
 	}
-	if e, ok := v.Addr().Interface().(Enum); ok {
+	if e, ok := reflect.TypeAssert[Enum](v.Addr()); ok {
 		return e.CoerceMembers(), true
 	}
 	return nil, false

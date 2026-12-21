@@ -2,9 +2,11 @@ package fake
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
+
 	"github.com/zkrebbekx/promptr"
 )
 
@@ -18,14 +20,14 @@ func TestStreamToolsScript(t *testing.T) {
 		Convey("When the first StreamTools turn is consumed", func() {
 			ts, err := p.StreamTools(context.Background(), nil, nil)
 			So(err, ShouldBeNil)
-			var streamed string
+			var streamed strings.Builder
 			for tok := range ts.Deltas {
-				streamed += tok
+				streamed.WriteString(tok)
 			}
 			reply, _ := ts.Reply()
 
 			Convey("Then a tool-call turn streams no text but reports its calls", func() {
-				So(streamed, ShouldEqual, "")
+				So(streamed.String(), ShouldEqual, "")
 				So(reply.Calls, ShouldHaveLength, 1)
 				So(reply.Calls[0].Name, ShouldEqual, "add")
 			})
@@ -40,16 +42,16 @@ func TestStreamToolsStreamsFinalText(t *testing.T) {
 		Convey("When StreamTools streams it", func() {
 			ts, err := p.StreamTools(context.Background(), nil, nil)
 			So(err, ShouldBeNil)
-			var got string
+			var got strings.Builder
 			var chunks int
 			for tok := range ts.Deltas {
-				got += tok
+				got.WriteString(tok)
 				chunks++
 			}
 			reply, _ := ts.Reply()
 
 			Convey("Then the text streams in chunks and Reply carries the whole text", func() {
-				So(got, ShouldEqual, `{"total":5}`)
+				So(got.String(), ShouldEqual, `{"total":5}`)
 				So(chunks, ShouldBeGreaterThan, 1)
 				So(reply.Text, ShouldEqual, `{"total":5}`)
 				So(reply.Calls, ShouldBeEmpty)

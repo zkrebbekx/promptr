@@ -2,17 +2,17 @@ package codegen
 
 import (
 	"reflect"
+	"slices"
 
 	"github.com/zkrebbekx/promptr/dsl"
 )
 
-// Package-level reflect.Type singletons for the leaf kinds a schema maps onto.
-var (
-	anyType     = reflect.TypeOf((*any)(nil)).Elem()
-	stringType  = reflect.TypeOf("")
-	intType     = reflect.TypeOf(0)
-	float64Type = reflect.TypeOf(float64(0))
-	boolType    = reflect.TypeOf(false)
+// The scalar type names of the DSL.
+const (
+	scalarString = "string"
+	scalarInt    = "int"
+	scalarFloat  = "float"
+	scalarBool   = "bool"
 )
 
 // TargetType picks the schema a tolerant-parse caller (e.g. the playground's
@@ -53,8 +53,9 @@ func UnionTypes(f *dsl.File) (types []reflect.Type, ok bool) {
 		return nil, false
 	}
 	b := newTypeBuilder(f)
-	for i := len(f.Funcs) - 1; i >= 0; i-- {
-		r := f.Funcs[i].Ret
+	for i := range slices.Backward(f.Funcs) {
+		v := &f.Funcs[i]
+		r := v.Ret
 		if r.List || r.Map {
 			continue
 		}
@@ -69,6 +70,13 @@ func UnionTypes(f *dsl.File) (types []reflect.Type, ok bool) {
 		}
 	}
 	return nil, false
+}
+
+// typeBuilder builds reflect types for the declarations of one file.
+type typeBuilder struct {
+	classes map[string]dsl.ClassDecl
+	enums   map[string]bool
+	unions  map[string]dsl.UnionDecl
 }
 
 // unionVariantTypes builds a struct type per named variant. It reports ok=false
@@ -108,18 +116,13 @@ func newTypeBuilder(f *dsl.File) *typeBuilder {
 	return b
 }
 
-type typeBuilder struct {
-	classes map[string]dsl.ClassDecl
-	enums   map[string]bool
-	unions  map[string]dsl.UnionDecl
-}
-
 // targetClassName prefers a function's plain (non-list, non-map, non-union)
 // return class — scanning from the last function so a coordinator's final shape
 // wins — then falls back to the first declared class.
 func (b *typeBuilder) targetClassName(f *dsl.File) string {
-	for i := len(f.Funcs) - 1; i >= 0; i-- {
-		r := f.Funcs[i].Ret
+	for i := range slices.Backward(f.Funcs) {
+		v := &f.Funcs[i]
+		r := v.Ret
 		if r.List || r.Map || len(r.Union) > 0 {
 			continue
 		}
@@ -138,13 +141,14 @@ func (b *typeBuilder) targetClassName(f *dsl.File) string {
 // (reflect.StructOf cannot express a type that references itself).
 func (b *typeBuilder) classStruct(c dsl.ClassDecl, onPath map[string]bool) reflect.Type {
 	if onPath[c.Name] {
-		return anyType
+		return reflect.TypeFor[any]()
 	}
 	onPath[c.Name] = true
 	defer delete(onPath, c.Name)
 
 	fields := make([]reflect.StructField, 0, len(c.Fields))
-	for _, fld := range c.Fields {
+	for i := range c.Fields {
+		fld := &c.Fields[i]
 		fields = append(fields, reflect.StructField{
 			Name: exportName(fld.Name),
 			Type: b.refType(fld.Type, onPath),
@@ -152,7 +156,7 @@ func (b *typeBuilder) classStruct(c dsl.ClassDecl, onPath map[string]bool) refle
 		})
 	}
 	if len(fields) == 0 {
-		return anyType
+		return reflect.TypeFor[any]()
 	}
 	return reflect.StructOf(fields)
 }
@@ -161,14 +165,14 @@ func (b *typeBuilder) classStruct(c dsl.ClassDecl, onPath map[string]bool) refle
 // nested classes. Unions and unknown names degrade to any so input still parses.
 func (b *typeBuilder) refType(t dsl.TypeRef, onPath map[string]bool) reflect.Type {
 	if t.Map {
-		elem := anyType
+		elem := reflect.TypeFor[any]()
 		if t.Elem != nil {
 			elem = b.refType(*t.Elem, onPath)
 		}
-		return reflect.MapOf(stringType, elem)
+		return reflect.MapOf(reflect.TypeFor[string](), elem)
 	}
 	if len(t.Union) > 0 {
-		return anyType
+		return reflect.TypeFor[any]()
 	}
 	base := b.scalarType(t.Name, onPath)
 	if t.List {
@@ -179,23 +183,23 @@ func (b *typeBuilder) refType(t dsl.TypeRef, onPath map[string]bool) reflect.Typ
 
 func (b *typeBuilder) scalarType(name string, onPath map[string]bool) reflect.Type {
 	switch name {
-	case "string":
-		return stringType
-	case "int":
-		return intType
-	case "float":
-		return float64Type
-	case "bool":
-		return boolType
+	case scalarString:
+		return reflect.TypeFor[string]()
+	case scalarInt:
+		return reflect.TypeFor[int]()
+	case scalarFloat:
+		return reflect.TypeFor[float64]()
+	case scalarBool:
+		return reflect.TypeFor[bool]()
 	}
 	if c, ok := b.classes[name]; ok {
 		return b.classStruct(c, onPath)
 	}
 	if b.enums[name] {
 		// Enums are closed sets of string members; a string field captures them.
-		return stringType
+		return reflect.TypeFor[string]()
 	}
-	return anyType
+	return reflect.TypeFor[any]()
 }
 
 // exportName turns a schema field name into a valid exported Go identifier so

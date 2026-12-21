@@ -23,7 +23,7 @@ const valxPkg = "github.com/zkrebbekx/valx"
 // Generate renders the whole File as a single Go source file in package pkg.
 func Generate(pkg string, f *dsl.File) ([]byte, error) {
 	desugarInlineUnions(f)
-	g := &gen{pkg: pkg, file: f, enums: map[string]dsl.EnumDecl{}, unions: map[string]dsl.UnionDecl{}, tools: map[string]dsl.ToolDecl{}, funcs: map[string]dsl.FuncDecl{}, subAgents: map[string]bool{}}
+	g := &gen{pkg: pkg, file: f, enums: map[string]dsl.EnumDecl{}, unions: map[string]dsl.UnionDecl{}, tools: map[string]dsl.ToolDecl{}, funcs: map[string]*dsl.FuncDecl{}, subAgents: map[string]bool{}}
 	for _, e := range f.Enums {
 		g.enums[e.Name] = e
 	}
@@ -33,13 +33,15 @@ func Generate(pkg string, f *dsl.File) ([]byte, error) {
 	for _, t := range f.Tools {
 		g.tools[t.Name] = t
 	}
-	for _, fn := range f.Funcs {
+	for i := range f.Funcs {
+		fn := &f.Funcs[i]
 		g.funcs[fn.Name] = fn
 	}
 	// A function named in another function's `tools` list (and not a declared
 	// tool) is a sub-agent: it needs a generated args struct so the orchestrator
 	// can coerce the model's JSON call into it.
-	for _, fn := range f.Funcs {
+	for i := range f.Funcs {
+		fn := &f.Funcs[i]
 		for _, ref := range fn.Tools {
 			if _, isTool := g.tools[ref]; !isTool {
 				if _, isFunc := g.funcs[ref]; isFunc {
@@ -77,7 +79,7 @@ type gen struct {
 	enums      map[string]dsl.EnumDecl
 	unions     map[string]dsl.UnionDecl
 	tools      map[string]dsl.ToolDecl
-	funcs      map[string]dsl.FuncDecl
+	funcs      map[string]*dsl.FuncDecl
 	subAgents  map[string]bool // functions delegated to as sub-agents (need an args struct)
 	usedCtx    bool
 	usedCoerce bool // generated code references the coerce package
@@ -102,7 +104,8 @@ func (g *gen) render() string {
 	for _, t := range g.file.Tools {
 		g.renderTool(&body, t)
 	}
-	for _, fn := range g.file.Funcs {
+	for i := range g.file.Funcs {
+		fn := &g.file.Funcs[i]
 		g.renderFunc(&body, fn)
 	}
 
@@ -148,7 +151,7 @@ func (g *gen) renderEnum(b *strings.Builder, e dsl.EnumDecl) {
 		}
 		b.WriteString(")\n\n")
 	}
-	fmt.Fprintf(b, "// CoerceMembers lets the coerce kernel fuzzy-match model output to a member.\n")
+	b.WriteString("// CoerceMembers lets the coerce kernel fuzzy-match model output to a member.\n")
 	fmt.Fprintf(b, "func (%s) CoerceMembers() []string {\n\treturn []string{", e.Name)
 	for i, m := range e.Members {
 		if i > 0 {
@@ -161,7 +164,8 @@ func (g *gen) renderEnum(b *strings.Builder, e dsl.EnumDecl) {
 
 func (g *gen) renderClass(b *strings.Builder, c dsl.ClassDecl) {
 	fmt.Fprintf(b, "type %s struct {\n", c.Name)
-	for _, fld := range c.Fields {
+	for i := range c.Fields {
+		fld := &c.Fields[i]
 		// @alias renames the wire/json field so the coerce kernel binds the
 		// model's output (which the baked schema shows under the alias) to it.
 		jsonTag := wireName(fld)
@@ -185,7 +189,7 @@ func (g *gen) renderClass(b *strings.Builder, c dsl.ClassDecl) {
 
 // wireName is the json/prompt name for a field: its @alias if set, else its
 // declared name.
-func wireName(fld dsl.FieldDecl) string {
+func wireName(fld *dsl.FieldDecl) string {
 	if fld.Alias != "" {
 		return fld.Alias
 	}
@@ -283,7 +287,7 @@ func (g *gen) paramSchema(params []dsl.Param) string {
 // needsHandlers reports whether a function's tools list contains at least one
 // Go-backed `tool` (vs. only sub-agent function refs). Only such functions take
 // a generated `<Func>Tools` handlers struct.
-func (g *gen) needsHandlers(fn dsl.FuncDecl) bool {
+func (g *gen) needsHandlers(fn *dsl.FuncDecl) bool {
 	for _, name := range fn.Tools {
 		if _, ok := g.tools[name]; ok {
 			return true
@@ -292,7 +296,7 @@ func (g *gen) needsHandlers(fn dsl.FuncDecl) bool {
 	return false
 }
 
-func (g *gen) renderFunc(b *strings.Builder, fn dsl.FuncDecl) {
+func (g *gen) renderFunc(b *strings.Builder, fn *dsl.FuncDecl) {
 	g.usedCtx = true
 	var partParams []dsl.Param
 	params := []string{"ctx context.Context", "p promptr.Provider"}
@@ -360,7 +364,7 @@ func (g *gen) renderFunc(b *strings.Builder, fn dsl.FuncDecl) {
 
 // renderToolHandlers emits the `<Func>Tools` struct of typed handler funcs the
 // caller supplies — one field per tool the function may call.
-func (g *gen) renderToolHandlers(b *strings.Builder, fn dsl.FuncDecl) {
+func (g *gen) renderToolHandlers(b *strings.Builder, fn *dsl.FuncDecl) {
 	fmt.Fprintf(b, "// %sTools holds the Go implementations of the tools %s may call.\n", fn.Name, fn.Name)
 	fmt.Fprintf(b, "type %sTools struct {\n", fn.Name)
 	for _, name := range fn.Tools {
@@ -375,7 +379,7 @@ func (g *gen) renderToolHandlers(b *strings.Builder, fn dsl.FuncDecl) {
 
 // renderToolCall emits the []promptr.Tool literal (wrapping each typed handler)
 // and the RunTools call that drives the agent loop.
-func (g *gen) renderToolCall(b *strings.Builder, fn dsl.FuncDecl, elem string) {
+func (g *gen) renderToolCall(b *strings.Builder, fn *dsl.FuncDecl, elem string) {
 	g.usedCoerce = true
 	g.usedJSON = true
 	b.WriteString("\treturn promptr.RunTools[" + elem + "](ctx, p, prompt, []promptr.Tool{\n")
@@ -417,7 +421,7 @@ func (g *gen) renderToolEntry(b *strings.Builder, t dsl.ToolDecl) {
 // options (opt...) so observability hooks, the system prompt and the step budget
 // flow down the delegation tree — and the sub-agent runs its own typed extraction
 // (or nested loop) and feeds the result back up.
-func (g *gen) renderSubAgentEntry(b *strings.Builder, sub dsl.FuncDecl) {
+func (g *gen) renderSubAgentEntry(b *strings.Builder, sub *dsl.FuncDecl) {
 	desc := sub.Description
 	if desc == "" {
 		desc = "Delegate to the " + sub.Name + " sub-agent."
@@ -460,11 +464,11 @@ func (g *gen) renderOptions(partParams []dsl.Param, ret dsl.TypeRef) string {
 		}
 		fields = append(fields, fmt.Sprintf("UserParts: []promptr.Part{%s}", strings.Join(names, ", ")))
 	}
-	if g.retHasRules(ret, func(f dsl.FieldDecl) string { return f.Assert }) {
+	if g.retHasRules(ret, func(f *dsl.FieldDecl) string { return f.Assert }) {
 		g.usedValx = true
 		fields = append(fields, "Validate: func(v any) error { return valx.Validate(v) }")
 	}
-	if g.retHasRules(ret, func(f dsl.FieldDecl) string { return f.Check }) {
+	if g.retHasRules(ret, func(f *dsl.FieldDecl) string { return f.Check }) {
 		g.usedValx = true
 		fields = append(fields, `Check: func(v any) error { return valx.ValidateWith(v, "check") }`)
 	}
@@ -474,11 +478,11 @@ func (g *gen) renderOptions(partParams []dsl.Param, ret dsl.TypeRef) string {
 // retHasRules reports whether the return type's class graph declares any field
 // attribute selected by pick (e.g. @assert or @check), so the generated function
 // knows whether to wire the corresponding validation closure.
-func (g *gen) retHasRules(t dsl.TypeRef, pick func(dsl.FieldDecl) string) bool {
+func (g *gen) retHasRules(t dsl.TypeRef, pick func(*dsl.FieldDecl) string) bool {
 	return g.typeHasRules(t, pick, map[string]bool{})
 }
 
-func (g *gen) typeHasRules(t dsl.TypeRef, pick func(dsl.FieldDecl) string, seen map[string]bool) bool {
+func (g *gen) typeHasRules(t dsl.TypeRef, pick func(*dsl.FieldDecl) string, seen map[string]bool) bool {
 	for _, v := range t.Union {
 		if g.nameHasRules(v, pick, seen) {
 			return true
@@ -490,7 +494,7 @@ func (g *gen) typeHasRules(t dsl.TypeRef, pick func(dsl.FieldDecl) string, seen 
 	return g.nameHasRules(t.Name, pick, seen)
 }
 
-func (g *gen) nameHasRules(name string, pick func(dsl.FieldDecl) string, seen map[string]bool) bool {
+func (g *gen) nameHasRules(name string, pick func(*dsl.FieldDecl) string, seen map[string]bool) bool {
 	if name == "" || seen[name] {
 		return false
 	}
@@ -507,7 +511,8 @@ func (g *gen) nameHasRules(name string, pick func(dsl.FieldDecl) string, seen ma
 	if c == nil {
 		return false
 	}
-	for _, f := range c.Fields {
+	for i := range c.Fields {
+		f := &c.Fields[i]
 		if pick(f) != "" {
 			return true
 		}
@@ -556,7 +561,8 @@ func (g *gen) schemaFor(t dsl.TypeRef) string {
 	if c := g.classByName(t.Name); c != nil {
 		var b strings.Builder
 		b.WriteString("Answer with a JSON object of exactly this shape:\n{\n")
-		for _, fld := range c.Fields {
+		for i := range c.Fields {
+			fld := &c.Fields[i]
 			fmt.Fprintf(&b, "  %q: %s%s%s\n", wireName(fld), g.schemaType(fld.Type), optNote(fld.Type), descNote(fld))
 		}
 		b.WriteString("}")
@@ -583,7 +589,7 @@ func (g *gen) schemaType(t dsl.TypeRef) string {
 }
 
 // descNote appends a field's @description to its schema line as human guidance.
-func descNote(fld dsl.FieldDecl) string {
+func descNote(fld *dsl.FieldDecl) string {
 	if fld.Desc != "" {
 		return " // " + fld.Desc
 	}
@@ -656,7 +662,7 @@ func GenerateTests(pkg string, f *dsl.File) ([]byte, error) {
 
 // testable reports whether a function can be driven by a generated Go test: it
 // must be plain (non-streaming, non-tool) with no binary-part parameters.
-func testable(fn dsl.FuncDecl) bool {
+func testable(fn *dsl.FuncDecl) bool {
 	if fn.Stream || len(fn.Tools) > 0 {
 		return false
 	}
@@ -668,16 +674,17 @@ func testable(fn dsl.FuncDecl) bool {
 	return true
 }
 
-func funcDecl(f *dsl.File, name string) (dsl.FuncDecl, bool) {
-	for _, fn := range f.Funcs {
+func funcDecl(f *dsl.File, name string) (*dsl.FuncDecl, bool) {
+	for i := range f.Funcs {
+		fn := &f.Funcs[i]
 		if fn.Name == name {
 			return fn, true
 		}
 	}
-	return dsl.FuncDecl{}, false
+	return nil, false
 }
 
-func (g *gen) renderTest(b *strings.Builder, t dsl.TestDecl, fn dsl.FuncDecl) {
+func (g *gen) renderTest(b *strings.Builder, t dsl.TestDecl, fn *dsl.FuncDecl) {
 	fmt.Fprintf(b, "func Test%s(t *testing.T) {\n", goName(t.Name))
 	b.WriteString("\tif PromptrProvider == nil {\n\t\tt.Skip(\"promptr: set PromptrProvider to run generated tests\")\n\t}\n")
 
@@ -694,7 +701,8 @@ func (g *gen) renderTest(b *strings.Builder, t dsl.TestDecl, fn dsl.FuncDecl) {
 	}
 	cls, _ := classDecl(g.file, fn.Ret.Name)
 	ftypes := map[string]dsl.TypeRef{}
-	for _, fld := range cls.Fields {
+	for i := range cls.Fields {
+		fld := &cls.Fields[i]
 		ftypes[fld.Name] = fld.Type
 	}
 	for _, k := range t.ExpectKeys {
@@ -711,9 +719,9 @@ func (g *gen) renderTest(b *strings.Builder, t dsl.TestDecl, fn dsl.FuncDecl) {
 // member becomes its generated const (<Enum><Member>).
 func (g *gen) literal(t dsl.TypeRef, val string) string {
 	switch t.Name {
-	case "string":
+	case scalarString:
 		return quote(val)
-	case "int", "float", "bool":
+	case scalarInt, scalarFloat, scalarBool:
 		return val
 	default:
 		if _, isEnum := g.enums[t.Name]; isEnum {
@@ -757,19 +765,13 @@ func (g *gen) goType(t dsl.TypeRef) string {
 	}
 }
 
+// primitive returns the Go type for a DSL type name. The DSL string, int
+// and bool types have the same name in Go.
 func primitive(name string) string {
-	switch name {
-	case "string":
-		return "string"
-	case "int":
-		return "int"
-	case "float":
+	if name == scalarFloat {
 		return "float64"
-	case "bool":
-		return "bool"
-	default:
-		return name // a class or enum, used by name
 	}
+	return name // a scalar, or a class or enum, used by name
 }
 
 // goName converts a snake_case DSL field name to an exported Go field name.

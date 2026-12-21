@@ -2,12 +2,11 @@ package promptr_test
 
 import (
 	"context"
-	"errors"
 	"testing"
 
-	"github.com/zkrebbekx/promptr"
-
 	. "github.com/smartystreets/goconvey/convey"
+
+	"github.com/zkrebbekx/promptr"
 )
 
 // reporting is a provider that reports exact usage.
@@ -19,13 +18,13 @@ type reporting struct {
 func (r reporting) Complete(context.Context, []promptr.Message) (string, error) {
 	return r.reply, nil
 }
-func (r reporting) LastUsage() (int, int) { return r.prompt, r.repl }
+func (r reporting) LastUsage() (prompt, reply int) { return r.prompt, r.repl }
 
 // failing always errors.
 type failing struct{}
 
 func (failing) Complete(context.Context, []promptr.Message) (string, error) {
-	return "", errors.New("boom")
+	return "", errBoom
 }
 
 // scriptedTool is a ToolProvider that returns a final-text reply, for exercising
@@ -35,6 +34,7 @@ type scriptedTool struct{ text string }
 func (s scriptedTool) Complete(context.Context, []promptr.Message) (string, error) {
 	return s.text, nil
 }
+
 func (s scriptedTool) CompleteTools(context.Context, []promptr.Message, []promptr.ToolDef) (promptr.Reply, error) {
 	return promptr.Reply{Text: s.text}, nil
 }

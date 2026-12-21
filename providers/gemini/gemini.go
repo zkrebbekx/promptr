@@ -6,19 +6,23 @@
 package gemini
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/zkrebbekx/promptr"
+	"github.com/zkrebbekx/promptr/internal/wire"
+	"github.com/zkrebbekx/promptr/internal/xerr"
 )
 
-const defaultBaseURL = "https://generativelanguage.googleapis.com"
+const (
+	defaultBaseURL = "https://generativelanguage.googleapis.com"
+	provider       = "gemini"
+)
 
 // Client implements promptr.Provider against Gemini's generateContent endpoint.
 type Client struct {
@@ -79,12 +83,16 @@ type reqBody struct {
 }
 
 type respBody struct {
-	Candidates []struct {
-		Content content `json:"content"`
-	} `json:"candidates"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
+	Candidates []candidate `json:"candidates"`
+	Error      *apiError   `json:"error"`
+}
+
+type candidate struct {
+	Content content `json:"content"`
+}
+
+type apiError struct {
+	Message string `json:"message"`
 }
 
 // Complete maps promptr messages to Gemini's content list. Gemini uses the
@@ -92,48 +100,13 @@ type respBody struct {
 // separate systemInstruction field, so promptr's system messages are merged
 // there.
 func (c *Client) Complete(ctx context.Context, messages []promptr.Message) (string, error) {
-	if c.APIKey == "" {
-		return "", fmt.Errorf("gemini: empty API key")
-	}
 	body := buildBody(messages)
-
-	buf, err := json.Marshal(body)
+	parts, err := c.call(ctx, &body)
 	if err != nil {
 		return "", err
-	}
-	url := fmt.Sprintf("%s/v1beta/models/%s:generateContent", c.baseURL(), c.Model)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(buf))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("x-goog-api-key", c.APIKey)
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", err
-	}
-
-	var out respBody
-	if jerr := json.Unmarshal(raw, &out); jerr != nil {
-		return "", fmt.Errorf("gemini: decode response (%s): %w", resp.Status, jerr)
-	}
-	if resp.StatusCode != http.StatusOK {
-		if out.Error != nil {
-			return "", fmt.Errorf("gemini: %s: %s", resp.Status, out.Error.Message)
-		}
-		return "", fmt.Errorf("gemini: %s", resp.Status)
-	}
-	if len(out.Candidates) == 0 {
-		return "", fmt.Errorf("gemini: response had no candidates")
 	}
 	var sb strings.Builder
-	for _, p := range out.Candidates[0].Content.Parts {
+	for _, p := range parts {
 		sb.WriteString(p.Text)
 	}
 	return sb.String(), nil
@@ -215,9 +188,6 @@ func toResponseObj(s string) map[string]any {
 // either the model's final text or the tool calls it wants run. It implements
 // promptr.ToolProvider; the agent loop in the runtime drives the dispatch.
 func (c *Client) CompleteTools(ctx context.Context, messages []promptr.Message, tools []promptr.ToolDef) (promptr.Reply, error) {
-	if c.APIKey == "" {
-		return promptr.Reply{}, fmt.Errorf("gemini: empty API key")
-	}
 	body := buildBody(messages)
 	if len(tools) > 0 {
 		decls := make([]fnDecl, len(tools))
@@ -226,62 +196,65 @@ func (c *Client) CompleteTools(ctx context.Context, messages []promptr.Message, 
 		}
 		body.Tools = []tool{{FunctionDeclarations: decls}}
 	}
-
-	buf, err := json.Marshal(body)
+	parts, err := c.call(ctx, &body)
 	if err != nil {
 		return promptr.Reply{}, err
-	}
-	url := fmt.Sprintf("%s/v1beta/models/%s:generateContent", c.baseURL(), c.Model)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(buf))
-	if err != nil {
-		return promptr.Reply{}, err
-	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("x-goog-api-key", c.APIKey)
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return promptr.Reply{}, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return promptr.Reply{}, err
-	}
-
-	var out respBody
-	if jerr := json.Unmarshal(raw, &out); jerr != nil {
-		return promptr.Reply{}, fmt.Errorf("gemini: decode response (%s): %w", resp.Status, jerr)
-	}
-	if resp.StatusCode != http.StatusOK {
-		if out.Error != nil {
-			return promptr.Reply{}, fmt.Errorf("gemini: %s: %s", resp.Status, out.Error.Message)
-		}
-		return promptr.Reply{}, fmt.Errorf("gemini: %s", resp.Status)
-	}
-	if len(out.Candidates) == 0 {
-		return promptr.Reply{}, fmt.Errorf("gemini: response had no candidates")
 	}
 
 	var calls []promptr.ToolCall
 	var text strings.Builder
-	for i, p := range out.Candidates[0].Content.Parts {
-		switch {
-		case p.FunctionCall != nil:
-			args, _ := json.Marshal(p.FunctionCall.Args)
-			calls = append(calls, promptr.ToolCall{
-				ID:        fmt.Sprintf("%s-%d", p.FunctionCall.Name, i),
-				Name:      p.FunctionCall.Name,
-				Arguments: string(args),
-			})
-		default:
+	for i, p := range parts {
+		if p.FunctionCall == nil {
 			text.WriteString(p.Text)
+			continue
 		}
+		args, merr := json.Marshal(p.FunctionCall.Args)
+		if merr != nil {
+			return promptr.Reply{}, fmt.Errorf("gemini: encode the arguments of %s: %w", p.FunctionCall.Name, merr)
+		}
+		calls = append(calls, promptr.ToolCall{
+			ID:        p.FunctionCall.Name + "-" + strconv.Itoa(i),
+			Name:      p.FunctionCall.Name,
+			Arguments: string(args),
+		})
 	}
 	if len(calls) > 0 {
 		return promptr.Reply{Calls: calls}, nil
 	}
 	return promptr.Reply{Text: text.String()}, nil
+}
+
+// call sends body to the generateContent endpoint and returns the parts of
+// the first candidate.
+func (c *Client) call(ctx context.Context, body *reqBody) ([]part, error) {
+	if c.APIKey == "" {
+		return nil, xerr.New(promptr.ErrNoAPIKey, "gemini: empty API key")
+	}
+	header := http.Header{}
+	header.Set("X-Goog-Api-Key", c.APIKey)
+	req := &wire.Request{
+		Provider: provider,
+		Client:   c.httpClient(),
+		URL:      c.baseURL() + "/v1beta/models/" + c.Model + ":generateContent",
+		Header:   header,
+		Body:     body,
+	}
+	var out respBody
+	st, err := req.Call(ctx, wire.MaxBody, &out)
+	if err != nil {
+		return nil, err
+	}
+	if st.Code != http.StatusOK {
+		msg := ""
+		if out.Error != nil {
+			msg = out.Error.Message
+		}
+		return nil, req.Error(st, msg)
+	}
+	if len(out.Candidates) == 0 {
+		return nil, xerr.New(promptr.ErrEmptyResponse, "gemini: response had no candidates")
+	}
+	return out.Candidates[0].Content.Parts, nil
 }
 
 func (c *Client) baseURL() string {

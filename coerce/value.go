@@ -67,19 +67,24 @@ func (n node) asString() string {
 	return n.raw
 }
 
+// wordTrue is the text of a true boolean.
+const wordTrue = "true"
+
 // asBool interprets the node as a boolean, accepting the many truthy spellings
 // models use.
 func (n node) asBool() bool {
 	switch n.kind {
 	case kBool:
-		return n.raw == "true"
+		return n.raw == wordTrue
 	case kNum:
 		return parseNum(n.raw) != 0
 	case kStr:
 		switch strings.ToLower(strings.TrimSpace(n.raw)) {
-		case "true", "yes", "y", "1", "on", "t":
+		case wordTrue, "yes", "y", "1", "on", "t":
 			return true
 		}
+		return false
+	case kNull, kArr, kObj:
 		return false
 	}
 	return false
@@ -92,9 +97,10 @@ func (n node) asNumber() float64 {
 	case kNum, kStr:
 		return parseNum(n.raw)
 	case kBool:
-		if n.raw == "true" {
+		if n.raw == wordTrue {
 			return 1
 		}
+	case kNull, kArr, kObj:
 	}
 	return 0
 }
@@ -106,7 +112,7 @@ func (n node) asAny() any {
 	case kNull:
 		return nil
 	case kBool:
-		return n.raw == "true"
+		return n.raw == wordTrue
 	case kNum:
 		return parseNum(n.raw)
 	case kStr:

@@ -1,7 +1,8 @@
 package dsl
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"strings"
 )
 
@@ -85,7 +86,7 @@ func (p *printer) file(f *File) {
 		t := f.Tests[i]
 		ds = append(ds, decl{t.Line, func(p *printer) { p.test(t) }})
 	}
-	sort.SliceStable(ds, func(i, j int) bool { return ds[i].line < ds[j].line })
+	slices.SortStableFunc(ds, func(a, b decl) int { return cmp.Compare(a.line, b.line) })
 
 	for i, d := range ds {
 		if i > 0 {
@@ -106,13 +107,15 @@ func (p *printer) union(u UnionDecl) {
 func (p *printer) class(c ClassDecl) {
 	p.emit(c.Line, "class "+c.Name+" {")
 	nameW, typeW := 0, 0
-	for _, fld := range c.Fields {
+	for i := range c.Fields {
+		fld := &c.Fields[i]
 		nameW = max(nameW, len(fld.Name))
 		if attrs := fieldAttrs(fld); len(attrs) > 0 {
 			typeW = max(typeW, len(renderType(fld.Type)))
 		}
 	}
-	for _, fld := range c.Fields {
+	for i := range c.Fields {
+		fld := &c.Fields[i]
 		s := "  " + pad(fld.Name, nameW) + " "
 		attrs := fieldAttrs(fld)
 		if len(attrs) > 0 {
@@ -139,7 +142,7 @@ func (p *printer) client(c ClientDecl) {
 	for k := range c.Extra {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	for _, k := range keys {
 		rows = append(rows, kv{k, quote(c.Extra[k])})
 	}
@@ -213,7 +216,7 @@ func (p *printer) kvBlock(name string, kv map[string]string) {
 	for k := range kv {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	keyW := 0
 	for _, k := range keys {
 		keyW = max(keyW, len(k))
@@ -285,7 +288,7 @@ func renderType(t TypeRef) string {
 }
 
 // fieldAttrs renders a field's attributes in canonical order.
-func fieldAttrs(f FieldDecl) []string {
+func fieldAttrs(f *FieldDecl) []string {
 	var out []string
 	if f.Desc != "" {
 		out = append(out, "@description("+quote(f.Desc)+")")
@@ -307,7 +310,7 @@ func fieldAttrs(f FieldDecl) []string {
 // comment prints just above the first output line whose source line is at or
 // past it (or at the end if there is none), indented to match that line.
 func mergeComments(lines []line, comments []comment) []string {
-	sort.SliceStable(comments, func(i, j int) bool { return comments[i].line < comments[j].line })
+	slices.SortStableFunc(comments, func(a, b comment) int { return cmp.Compare(a.line, b.line) })
 
 	leading := map[int][]string{} // output index -> comment texts to print before it
 	const atEnd = -1

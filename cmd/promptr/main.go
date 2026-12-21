@@ -88,7 +88,7 @@ func cmdFmt(args []string) int {
 
 	rc := 0
 	for _, in := range files {
-		srcBytes, rerr := os.ReadFile(in)
+		srcBytes, rerr := os.ReadFile(filepath.Clean(in))
 		if rerr != nil {
 			fmt.Fprintf(os.Stderr, "promptr: %s: %v\n", in, rerr)
 			rc = 1
@@ -109,7 +109,7 @@ func cmdFmt(args []string) int {
 			}
 		case *write:
 			if changed {
-				if werr := os.WriteFile(in, []byte(out), 0o644); werr != nil {
+				if werr := writeSource(in, []byte(out)); werr != nil {
 					fmt.Fprintf(os.Stderr, "promptr: %s: %v\n", in, werr)
 					rc = 1
 					continue
@@ -146,7 +146,7 @@ func cmdCheck(args []string) int {
 
 	rc := 0
 	for _, in := range files {
-		srcBytes, rerr := os.ReadFile(in)
+		srcBytes, rerr := os.ReadFile(filepath.Clean(in))
 		if rerr != nil {
 			fmt.Fprintf(os.Stderr, "promptr: %s: %v\n", in, rerr)
 			rc = 1
@@ -204,7 +204,7 @@ func cmdGenerate(args []string) int {
 }
 
 func compileFile(in, pkgOverride string) error {
-	srcBytes, err := os.ReadFile(in)
+	srcBytes, err := os.ReadFile(filepath.Clean(in))
 	if err != nil {
 		return err
 	}
@@ -220,7 +220,7 @@ func compileFile(in, pkgOverride string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(outPath(in), out, 0o644); err != nil {
+	if err := writeSource(outPath(in), out); err != nil {
 		return err
 	}
 	// Emit a sibling _test.go for any `test` blocks; remove a stale one when the
@@ -235,7 +235,7 @@ func compileFile(in, pkgOverride string) error {
 		}
 		return nil
 	}
-	return os.WriteFile(testPath(in), tests, 0o644)
+	return writeSource(testPath(in), tests)
 }
 
 func outPath(in string) string {
@@ -244,6 +244,13 @@ func outPath(in string) string {
 
 func testPath(in string) string {
 	return strings.TrimSuffix(in, ".promptr") + ".promptr_test.go"
+}
+
+// writeSource writes a Go or .promptr source file.
+func writeSource(path string, data []byte) error {
+	// A source file is read by the user's editor, the go tool and version
+	// control, like the other source files of the package, so it is 0644.
+	return os.WriteFile(path, data, 0o644) //nolint:gosec // G306: Source files must be readable by the group, see above.
 }
 
 // collect resolves the path args to a deduplicated list of .promptr files.
@@ -257,40 +264,54 @@ func collect(paths []string) ([]string, error) {
 		}
 	}
 	for _, p := range paths {
-		switch {
-		case strings.HasSuffix(p, "..."):
-			root := strings.TrimSuffix(p, "...")
-			if root == "" {
-				root = "."
-			}
-			err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-				if err != nil {
-					return err
-				}
-				if !d.IsDir() && strings.HasSuffix(path, ".promptr") {
-					add(path)
-				}
-				return nil
-			})
-			if err != nil {
-				return nil, err
-			}
-		default:
-			info, err := os.Stat(p)
-			if err != nil {
-				return nil, err
-			}
-			if info.IsDir() {
-				matches, _ := filepath.Glob(filepath.Join(p, "*.promptr"))
-				for _, m := range matches {
-					add(m)
-				}
-			} else {
-				add(p)
-			}
+		var err error
+		if root, ok := strings.CutSuffix(p, "..."); ok {
+			err = collectTree(root, add)
+		} else {
+			err = collectPath(p, add)
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
+}
+
+// collectTree adds each .promptr file below root. An empty root is ".".
+func collectTree(root string, add func(string)) error {
+	if root == "" {
+		root = "."
+	}
+	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(path, ".promptr") {
+			add(path)
+		}
+		return nil
+	})
+}
+
+// collectPath adds the file p, or each .promptr file directly in the
+// directory p.
+func collectPath(p string, add func(string)) error {
+	info, err := os.Stat(p)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		add(p)
+		return nil
+	}
+	matches, err := filepath.Glob(filepath.Join(p, "*.promptr"))
+	if err != nil {
+		return err
+	}
+	for _, m := range matches {
+		add(m)
+	}
+	return nil
 }
 
 // inferPackage reads the first Go file in dir for its package clause; failing
