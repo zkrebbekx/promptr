@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/zkrebbekx/promptr/compare/v0.15.1...v0.16.0) (2026-12-21)
+
+
+### Features
+
+* typed provider errors, strict lint and a Go 1.26 floor ([#44](https://github.com/zkrebbekx/promptr/issues/44)) ([9c6278c](https://github.com/zkrebbekx/promptr/commit/9c6278c1ca33e7dd62567b6616d037115d84f8bc))
+
 ## [0.15.1](https://github.com/zkrebbekx/promptr/compare/v0.15.0...v0.15.1) (2026-06-29)
 
 
