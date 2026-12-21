@@ -18,7 +18,7 @@ type Partial[T any] struct {
 // the input channel closes.
 func Stream[T any](chunks <-chan string) <-chan Partial[T] {
 	out := make(chan Partial[T])
-	t := reflect.TypeOf((*T)(nil)).Elem()
+	t := reflect.TypeFor[T]()
 	go func() {
 		defer close(out)
 		var acc []byte
@@ -28,7 +28,7 @@ func Stream[T any](chunks <-chan string) <-chan Partial[T] {
 			rv, err := coerceNode(n, t)
 			var v T
 			if err == nil && rv.IsValid() {
-				v, _ = rv.Interface().(T)
+				v, _ = reflect.TypeAssert[T](rv)
 			}
 			out <- Partial[T]{Value: v, Complete: complete, Err: err}
 		}

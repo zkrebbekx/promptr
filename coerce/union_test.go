@@ -3,9 +3,9 @@ package coerce_test
 import (
 	"testing"
 
-	"github.com/zkrebbekx/promptr/coerce"
-
 	. "github.com/smartystreets/goconvey/convey"
+
+	"github.com/zkrebbekx/promptr/coerce"
 )
 
 // A sumx-style sealed union of agent actions.

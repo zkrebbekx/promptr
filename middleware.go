@@ -2,9 +2,11 @@ package promptr
 
 import (
 	"context"
-	"fmt"
+	"slices"
 	"sync"
 	"time"
+
+	"github.com/zkrebbekx/promptr/internal/xerr"
 )
 
 // Middleware wraps a Provider to add cross-cutting behaviour — logging, metrics,
@@ -21,8 +23,8 @@ type Middleware func(Provider) Provider
 // Chain applies middlewares to p, outermost first: Chain(p, a, b) yields
 // a(b(p)), so a sees each call before b does.
 func Chain(p Provider, mws ...Middleware) Provider {
-	for i := len(mws) - 1; i >= 0; i-- {
-		p = mws[i](p)
+	for _, mw := range slices.Backward(mws) {
+		p = mw(p)
 	}
 	return p
 }
@@ -107,7 +109,7 @@ func (t *toolCollector) Complete(ctx context.Context, messages []Message) (strin
 	if p, ok := t.inner.(Provider); ok {
 		return p.Complete(ctx, messages)
 	}
-	return "", fmt.Errorf("promptr: wrapped tool provider does not implement Complete")
+	return "", xerr.New(ErrUnsupported, "promptr: wrapped tool provider does not implement Complete")
 }
 
 func (t *toolCollector) CompleteTools(ctx context.Context, messages []Message, tools []ToolDef) (Reply, error) {

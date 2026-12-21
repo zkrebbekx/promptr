@@ -33,19 +33,19 @@ func parseTolerant(raw string) (node, bool) {
 // one is present, otherwise the input unchanged. A language tag on the opening
 // fence (```json) is dropped.
 func stripFences(s string) string {
-	i := strings.Index(s, "```")
-	if i < 0 {
+	_, after, ok := strings.Cut(s, "```")
+	if !ok {
 		return s
 	}
-	rest := s[i+3:]
+	rest := after
 	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
 		first := strings.TrimSpace(rest[:nl])
 		if !strings.ContainsAny(first, "{}[]\"") {
 			rest = rest[nl+1:]
 		}
 	}
-	if j := strings.Index(rest, "```"); j >= 0 {
-		return rest[:j]
+	if before, _, ok := strings.Cut(rest, "```"); ok {
+		return before
 	}
 	return rest
 }
@@ -149,7 +149,7 @@ func (p *parser) parseObject(depth int) node {
 		if c := p.s[p.i]; c == '"' || c == '\'' || c == '`' {
 			key = p.parseString().raw
 		} else {
-			key = p.scanBareword(true)
+			key = p.scanKey()
 		}
 		p.skipWS()
 		if p.i < len(p.s) && p.s[p.i] == ':' {
@@ -237,7 +237,7 @@ func (p *parser) readUnicodeEscape() (rune, bool) {
 	if p.i+4 >= len(p.s) {
 		return 0, false
 	}
-	v, err := strconv.ParseUint(p.s[p.i+1:p.i+5], 16, 32)
+	v, err := strconv.ParseUint(p.s[p.i+1:p.i+5], 16, 16)
 	if err != nil {
 		return 0, false
 	}
@@ -246,19 +246,27 @@ func (p *parser) readUnicodeEscape() (rune, bool) {
 }
 
 func (p *parser) parseBareword() node {
-	return classifyBareword(p.scanBareword(false))
+	return classifyBareword(p.scanBareword())
 }
 
-// scanBareword reads an unquoted token up to the next structural byte. Keys
-// additionally stop at whitespace (so `{foo bar: 1}` reads key "foo").
-func (p *parser) scanBareword(isKey bool) string {
+// scanBareword reads an unquoted value up to the next structural byte.
+func (p *parser) scanBareword() string {
+	return p.scanUntil(func(byte) bool { return false })
+}
+
+// scanKey reads an unquoted key. A key also stops at whitespace, so
+// `{foo bar: 1}` reads the key "foo".
+func (p *parser) scanKey() string {
+	return p.scanUntil(func(c byte) bool { return c == ' ' || c == '\t' })
+}
+
+// scanUntil reads an unquoted token up to the next structural byte, or up to
+// the next byte for which stop returns true.
+func (p *parser) scanUntil(stop func(c byte) bool) string {
 	start := p.i
 	for p.i < len(p.s) {
 		c := p.s[p.i]
-		if c == ',' || c == '}' || c == ']' || c == ':' || c == '\n' || c == '\r' {
-			break
-		}
-		if isKey && (c == ' ' || c == '\t') {
+		if c == ',' || c == '}' || c == ']' || c == ':' || c == '\n' || c == '\r' || stop(c) {
 			break
 		}
 		p.i++
@@ -270,8 +278,8 @@ func classifyBareword(t string) node {
 	switch strings.ToLower(t) {
 	case "", "null", "nil", "none":
 		return node{kind: kNull, raw: t}
-	case "true":
-		return node{kind: kBool, raw: "true"}
+	case wordTrue:
+		return node{kind: kBool, raw: wordTrue}
 	case "false":
 		return node{kind: kBool, raw: "false"}
 	}

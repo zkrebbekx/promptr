@@ -3,6 +3,7 @@ package promptr
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -74,14 +75,17 @@ func lexTemplate(s string) []segment {
 
 // --- parsing: segments -> a node tree --------------------------------------
 
-type node interface{}
+type node any
 
-type textNode struct{ text string }
-type varNode struct{ path string }
-type ifNode struct {
-	cond      string
-	then, alt []node
-}
+type (
+	textNode struct{ text string }
+	varNode  struct{ path string }
+	ifNode   struct {
+		cond      string
+		then, alt []node
+	}
+)
+
 type forNode struct {
 	name string
 	path string
@@ -94,7 +98,7 @@ type forNode struct {
 func parseTemplate(segs []segment, i int, stop string) ([]node, int, error) {
 	var nodes []node
 	stops := map[string]bool{}
-	for _, s := range strings.Split(stop, ",") {
+	for s := range strings.SplitSeq(stop, ",") {
 		if s != "" {
 			stops[s] = true
 		}
@@ -215,10 +219,10 @@ func evalCond(cond string, scopes []map[string]any) any {
 	if rest, ok := strings.CutPrefix(cond, "not "); ok {
 		return !truthy(evalCond(rest, scopes))
 	}
-	if op, lhs, rhs, ok := splitCompare(cond); ok {
-		got := stringify(lookup(strings.TrimSpace(lhs), scopes))
-		want := strings.Trim(strings.TrimSpace(rhs), `"`)
-		if op == "==" {
+	if c, ok := splitCompare(cond); ok {
+		got := stringify(lookup(strings.TrimSpace(c.lhs), scopes))
+		want := strings.Trim(strings.TrimSpace(c.rhs), `"`)
+		if c.op == "==" {
 			return got == want
 		}
 		return got != want
@@ -226,13 +230,20 @@ func evalCond(cond string, scopes []map[string]any) any {
 	return lookup(cond, scopes)
 }
 
-func splitCompare(s string) (op, lhs, rhs string, ok bool) {
-	for _, o := range []string{"==", "!="} {
-		if i := strings.Index(s, o); i >= 0 {
-			return o, s[:i], s[i+2:], true
+// comparison is a condition of the form `lhs == rhs` or `lhs != rhs`.
+type comparison struct {
+	op, lhs, rhs string
+}
+
+// splitCompare splits s at its first == or != operator. It returns false
+// when s has no operator.
+func splitCompare(s string) (comparison, bool) {
+	for _, op := range []string{"==", "!="} {
+		if lhs, rhs, ok := strings.Cut(s, op); ok {
+			return comparison{op: op, lhs: lhs, rhs: rhs}, true
 		}
 	}
-	return "", "", "", false
+	return comparison{}, false
 }
 
 // lookup resolves a dotted path against the scope stack (innermost first),
@@ -244,8 +255,8 @@ func lookup(path string, scopes []map[string]any) any {
 	}
 	var cur any
 	found := false
-	for i := len(scopes) - 1; i >= 0; i-- {
-		if v, ok := scopes[i][parts[0]]; ok {
+	for _, scope := range slices.Backward(scopes) {
+		if v, ok := scope[parts[0]]; ok {
 			cur, found = v, true
 			break
 		}
@@ -278,9 +289,8 @@ func field(v any, name string) any {
 			return mv.Interface()
 		}
 	case reflect.Struct:
-		if f := rv.FieldByNameFunc(func(s string) bool {
-			return strings.EqualFold(s, name)
-		}); f.IsValid() && f.CanInterface() {
+		f := rv.FieldByNameFunc(func(s string) bool { return strings.EqualFold(s, name) })
+		if f.IsValid() && f.CanInterface() {
 			return f.Interface()
 		}
 	}
@@ -313,7 +323,7 @@ func truthy(v any) bool {
 	switch rv.Kind() {
 	case reflect.Bool:
 		return rv.Bool()
-	case reflect.String:
+	case reflect.String, reflect.Slice, reflect.Array, reflect.Map:
 		return rv.Len() > 0
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return rv.Int() != 0
@@ -321,8 +331,6 @@ func truthy(v any) bool {
 		return rv.Uint() != 0
 	case reflect.Float32, reflect.Float64:
 		return rv.Float() != 0
-	case reflect.Slice, reflect.Array, reflect.Map:
-		return rv.Len() > 0
 	case reflect.Pointer, reflect.Interface:
 		return !rv.IsNil()
 	}

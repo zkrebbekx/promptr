@@ -2,7 +2,6 @@ package promptr
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"github.com/zkrebbekx/promptr/coerce"
@@ -51,77 +50,53 @@ func RunToolsStream[T any](ctx context.Context, p Provider, prompt string, tools
 		return out, nil
 	}
 
-	defs := make([]ToolDef, len(tools))
-	byName := make(map[string]Tool, len(tools))
-	for i, t := range tools {
-		defs[i] = t.Def
-		byName[t.Def.Name] = t
-	}
-
-	msgs := make([]Message, 0, 8)
-	if opts.System != "" {
-		msgs = append(msgs, Message{Role: "system", Content: opts.System})
-	}
-	msgs = append(msgs, opts.userMessage(prompt))
-
+	l := newToolLoop(prompt, tools, &opts)
 	out := make(chan Partial[T])
 	go func() {
 		defer close(out)
 		steps := opts.maxSteps()
 		var lastErr error
-		for step := 0; step < steps; step++ {
-			ts, err := sp.StreamTools(ctx, msgs, defs)
+		for range steps {
+			reply, err := streamTurn(ctx, sp, l, out)
 			if err != nil {
 				emit(ctx, out, Partial[T]{Err: err})
 				return
 			}
-
-			// Surface partials as the turn's text accumulates. A turn that ends in
-			// tool calls usually emits little or no text, so it rarely coerces; the
-			// final-answer turn is the one whose partials matter.
-			var acc strings.Builder
-			for tok := range ts.Deltas {
-				acc.WriteString(tok)
-				if v, perr := coerce.Into[T](acc.String()); perr == nil {
-					if !emit(ctx, out, Partial[T]{Value: v, Complete: false}) {
-						return
-					}
-				}
-			}
-
-			reply, err := ts.Reply()
-			if err != nil {
-				emit(ctx, out, Partial[T]{Err: err})
-				return
-			}
-
-			if len(reply.Calls) == 0 {
-				v, repair, ferr := finalize[T](reply.Text, opts)
-				if ferr == nil {
-					emit(ctx, out, Partial[T]{Value: v, Complete: true})
-					return
-				}
-				lastErr = ferr
-				msgs = append(msgs,
-					Message{Role: "assistant", Content: reply.Text},
-					Message{Role: "user", Content: repair},
-				)
+			if len(reply.Calls) > 0 {
+				l.runCalls(ctx, reply.Calls)
 				continue
 			}
-
-			msgs = append(msgs, Message{Role: "assistant", ToolCalls: reply.Calls})
-			results := runCalls(ctx, byName, reply.Calls, opts.ParallelTools)
-			for i, call := range reply.Calls {
-				msgs = append(msgs, Message{Role: "tool", ToolCallID: call.ID, Content: results[i]})
+			v, ferr := finalizeTurn[T](l, reply.Text, &opts)
+			if ferr == nil {
+				emit(ctx, out, Partial[T]{Value: v, Complete: true})
+				return
 			}
+			lastErr = ferr
 		}
-
-		if lastErr == nil {
-			lastErr = fmt.Errorf("promptr: tool loop did not converge within %d steps", steps)
-		}
-		emit(ctx, out, Partial[T]{Err: lastErr})
+		emit(ctx, out, Partial[T]{Err: notConverged(lastErr, steps)})
 	}()
 	return out, nil
+}
+
+// streamTurn streams one model turn. It emits a partial value each time the
+// text so far coerces into T, and returns the reply of the turn. A turn that
+// ends in tool calls usually emits little or no text, so it rarely coerces;
+// the final-answer turn is the one whose partials matter. It returns
+// context.Canceled, or the context's error, when the consumer stops reading.
+func streamTurn[T any](ctx context.Context, sp StreamToolProvider, l *toolLoop, out chan<- Partial[T]) (Reply, error) {
+	ts, err := sp.StreamTools(ctx, l.msgs, l.defs)
+	if err != nil {
+		return Reply{}, err
+	}
+	var acc strings.Builder
+	for tok := range ts.Deltas {
+		acc.WriteString(tok)
+		v, perr := coerce.Into[T](acc.String())
+		if perr == nil && !emit(ctx, out, Partial[T]{Value: v, Complete: false}) {
+			return Reply{}, ctx.Err()
+		}
+	}
+	return ts.Reply()
 }
 
 // emit sends p on out unless ctx is done; it reports whether the send succeeded.

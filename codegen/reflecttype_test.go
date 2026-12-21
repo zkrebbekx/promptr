@@ -4,11 +4,11 @@ import (
 	"reflect"
 	"testing"
 
+	. "github.com/smartystreets/goconvey/convey"
+
 	"github.com/zkrebbekx/promptr/codegen"
 	"github.com/zkrebbekx/promptr/coerce"
 	"github.com/zkrebbekx/promptr/dsl"
-
-	. "github.com/smartystreets/goconvey/convey"
 )
 
 func TestTargetTypeSchemaAlignedParse(t *testing.T) {

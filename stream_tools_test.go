@@ -33,10 +33,7 @@ func (p *streamTP) StreamTools(ctx context.Context, msgs []Message, _ []ToolDef)
 		}
 		const size = 4
 		for j := 0; j < len(r.Text); j += size {
-			end := j + size
-			if end > len(r.Text) {
-				end = len(r.Text)
-			}
+			end := min(j+size, len(r.Text))
 			select {
 			case deltas <- r.Text[j:end]:
 			case <-ctx.Done():

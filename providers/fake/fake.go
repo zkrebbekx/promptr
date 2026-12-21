@@ -6,10 +6,14 @@ package fake
 
 import (
 	"context"
-	"fmt"
+	"errors"
 
 	"github.com/zkrebbekx/promptr"
+	"github.com/zkrebbekx/promptr/internal/xerr"
 )
+
+// ErrNoReplies means that the Provider has no scripted reply for the call.
+var ErrNoReplies = errors.New("fake: no scripted replies")
 
 // Provider replies with Replies in order, one per Complete call. After the last
 // scripted reply it keeps returning that final reply. Calls records every
@@ -54,15 +58,10 @@ func (p *Provider) Complete(_ context.Context, msgs []promptr.Message) (string, 
 // keeps returning that final one. Every message slice is recorded in Calls.
 func (p *Provider) CompleteTools(_ context.Context, msgs []promptr.Message, _ []promptr.ToolDef) (promptr.Reply, error) {
 	p.Calls = append(p.Calls, msgs)
-	if len(p.ToolReplies) == 0 {
-		return promptr.Reply{}, fmt.Errorf("fake: no scripted tool replies")
+	r, err := p.nextToolReply()
+	if err != nil {
+		return promptr.Reply{}, err
 	}
-	i := p.tn
-	if i >= len(p.ToolReplies) {
-		i = len(p.ToolReplies) - 1
-	}
-	p.tn++
-	r := p.ToolReplies[i]
 	return promptr.Reply{Text: r.Text, Calls: r.Calls}, nil
 }
 
@@ -72,15 +71,10 @@ func (p *Provider) CompleteTools(_ context.Context, msgs []promptr.Message, _ []
 // hands back its Calls. It implements promptr.StreamToolProvider.
 func (p *Provider) StreamTools(ctx context.Context, msgs []promptr.Message, _ []promptr.ToolDef) (promptr.ToolStream, error) {
 	p.Calls = append(p.Calls, msgs)
-	if len(p.ToolReplies) == 0 {
-		return promptr.ToolStream{}, fmt.Errorf("fake: no scripted tool replies")
+	r, err := p.nextToolReply()
+	if err != nil {
+		return promptr.ToolStream{}, err
 	}
-	i := p.tn
-	if i >= len(p.ToolReplies) {
-		i = len(p.ToolReplies) - 1
-	}
-	p.tn++
-	r := p.ToolReplies[i]
 
 	size := p.ChunkSize
 	if size <= 0 {
@@ -93,10 +87,7 @@ func (p *Provider) StreamTools(ctx context.Context, msgs []promptr.Message, _ []
 			return // a tool-call turn carries no streamed text
 		}
 		for j := 0; j < len(r.Text); j += size {
-			end := j + size
-			if end > len(r.Text) {
-				end = len(r.Text)
-			}
+			end := min(j+size, len(r.Text))
 			select {
 			case deltas <- r.Text[j:end]:
 			case <-ctx.Done():
@@ -108,18 +99,6 @@ func (p *Provider) StreamTools(ctx context.Context, msgs []promptr.Message, _ []
 		Deltas: deltas,
 		Reply:  func() (promptr.Reply, error) { return promptr.Reply{Text: r.Text, Calls: r.Calls}, nil },
 	}, nil
-}
-
-func (p *Provider) nextReply() (string, error) {
-	if len(p.Replies) == 0 {
-		return "", fmt.Errorf("fake: no scripted replies")
-	}
-	i := p.n
-	if i >= len(p.Replies) {
-		i = len(p.Replies) - 1
-	}
-	p.n++
-	return p.Replies[i], nil
 }
 
 // ChunkSize is how many bytes each streamed chunk carries (default 8). It lets
@@ -143,10 +122,7 @@ func (p *Provider) Stream(ctx context.Context, msgs []promptr.Message) (<-chan s
 	go func() {
 		defer close(out)
 		for i := 0; i < len(reply); i += size {
-			end := i + size
-			if end > len(reply) {
-				end = len(reply)
-			}
+			end := min(i+size, len(reply))
 			select {
 			case out <- reply[i:end]:
 			case <-ctx.Done():
@@ -155,4 +131,27 @@ func (p *Provider) Stream(ctx context.Context, msgs []promptr.Message) (<-chan s
 		}
 	}()
 	return out, nil
+}
+
+func (p *Provider) nextReply() (string, error) {
+	if len(p.Replies) == 0 {
+		return "", ErrNoReplies
+	}
+	i := p.n
+	if i >= len(p.Replies) {
+		i = len(p.Replies) - 1
+	}
+	p.n++
+	return p.Replies[i], nil
+}
+
+// nextToolReply returns the next scripted tool reply. After the last entry it
+// keeps returning that final one.
+func (p *Provider) nextToolReply() (Reply, error) {
+	if len(p.ToolReplies) == 0 {
+		return Reply{}, xerr.New(ErrNoReplies, "fake: no scripted tool replies")
+	}
+	i := min(p.tn, len(p.ToolReplies)-1)
+	p.tn++
+	return p.ToolReplies[i], nil
 }

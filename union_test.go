@@ -4,10 +4,10 @@ import (
 	"context"
 	"testing"
 
+	. "github.com/smartystreets/goconvey/convey"
+
 	"github.com/zkrebbekx/promptr"
 	"github.com/zkrebbekx/promptr/providers/fake"
-
-	. "github.com/smartystreets/goconvey/convey"
 )
 
 // A sealed union mirroring what codegen emits for `union Action = Search | Escalate`.

@@ -4,10 +4,10 @@ import (
 	"context"
 	"testing"
 
+	. "github.com/smartystreets/goconvey/convey"
+
 	"github.com/zkrebbekx/promptr"
 	"github.com/zkrebbekx/promptr/providers/recorded"
-
-	. "github.com/smartystreets/goconvey/convey"
 )
 
 func msg(s string) []promptr.Message { return []promptr.Message{{Role: "user", Content: s}} }
@@ -26,7 +26,7 @@ func TestRecorded(t *testing.T) {
 			So(a, ShouldEqual, "first")
 			So(b, ShouldEqual, "second")
 
-			Convey("And the exhausted cassette errors", func() {
+			Convey("When a third Complete exhausts the cassette, it errors", func() {
 				_, err := p.Complete(context.Background(), msg("z"))
 				So(err, ShouldNotBeNil)
 				So(err.Error(), ShouldContainSubstring, "no remaining interaction")

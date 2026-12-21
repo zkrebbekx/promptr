@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
+
 	"github.com/zkrebbekx/promptr"
 )
 
@@ -20,7 +21,7 @@ func TestComplete(t *testing.T) {
 			gotPath = r.URL.Path
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &gotReq)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"message":{"role":"assistant","content":"local reply"}}`)
 		}))
 		defer srv.Close()
@@ -69,7 +70,7 @@ func TestCompleteTools(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &gotReq)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"message":{"tool_calls":[{"function":{"name":"GetWeather","arguments":{"city":"Oslo"}}}]}}`)
 		}))
 		defer srv.Close()
@@ -105,7 +106,7 @@ func TestCompleteTools(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &raw)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"message":{"content":"done"}}`)
 		}))
 		defer srv.Close()
@@ -122,11 +123,11 @@ func TestCompleteTools(t *testing.T) {
 			So(reply.Text, ShouldEqual, "done")
 
 			Convey("Then the wire carries tool_calls and a role:tool result named for its tool", func() {
-				msgs := raw["messages"].([]any)
+				msgs := as[[]any](raw["messages"])
 				So(msgs, ShouldHaveLength, 3)
-				assistant := msgs[1].(map[string]any)
+				assistant := as[map[string]any](msgs[1])
 				So(assistant["tool_calls"], ShouldNotBeNil)
-				toolMsg := msgs[2].(map[string]any)
+				toolMsg := as[map[string]any](msgs[2])
 				So(toolMsg["role"], ShouldEqual, "tool")
 				So(toolMsg["tool_name"], ShouldEqual, "GetWeather") // recovered by ID->name
 			})

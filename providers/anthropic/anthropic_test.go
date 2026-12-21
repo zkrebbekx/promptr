@@ -6,9 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
+
 	"github.com/zkrebbekx/promptr"
 )
 
@@ -20,7 +23,7 @@ func TestComplete(t *testing.T) {
 			gotHeaders = r.Header
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &gotReq)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"content":[{"type":"text","text":"hello "},{"type":"text","text":"world"}]}`)
 		}))
 		defer srv.Close()
@@ -40,8 +43,8 @@ func TestComplete(t *testing.T) {
 			})
 
 			Convey("Then auth and version headers are set", func() {
-				So(gotHeaders.Get("x-api-key"), ShouldEqual, "sk-test")
-				So(gotHeaders.Get("anthropic-version"), ShouldEqual, defaultVersion)
+				So(gotHeaders.Get("X-Api-Key"), ShouldEqual, "sk-test")
+				So(gotHeaders.Get("Anthropic-Version"), ShouldEqual, defaultVersion)
 			})
 
 			Convey("Then system is lifted out and only user/assistant remain in messages", func() {
@@ -87,7 +90,7 @@ func TestComplete(t *testing.T) {
 func TestStream(t *testing.T) {
 	Convey("Given a Messages API emitting SSE text deltas", t, func() {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("content-type", "text/event-stream")
+			w.Header().Set("Content-Type", "text/event-stream")
 			fl, _ := w.(http.Flusher)
 			for _, tok := range []string{"Hel", "lo"} {
 				_, _ = io.WriteString(w, `event: content_block_delta`+"\n"+
@@ -105,11 +108,11 @@ func TestStream(t *testing.T) {
 		Convey("When Stream is consumed, deltas arrive in order then the channel closes", func() {
 			ch, err := c.Stream(context.Background(), []promptr.Message{{Role: "user", Content: "hi"}})
 			So(err, ShouldBeNil)
-			var got string
+			var got strings.Builder
 			for tok := range ch {
-				got += tok
+				got.WriteString(tok)
 			}
-			So(got, ShouldEqual, "Hello")
+			So(got.String(), ShouldEqual, "Hello")
 		})
 	})
 }
@@ -120,7 +123,7 @@ func TestCompleteTools(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &gotReq)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"content":[{"type":"tool_use","id":"tu_1","name":"GetWeather","input":{"city":"Oslo"}}]}`)
 		}))
 		defer srv.Close()
@@ -154,7 +157,7 @@ func TestCompleteTools(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &raw)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"content":[{"type":"text","text":"done"}]}`)
 		}))
 		defer srv.Close()
@@ -171,16 +174,16 @@ func TestCompleteTools(t *testing.T) {
 			So(reply.Text, ShouldEqual, "done")
 
 			Convey("Then the assistant turn carries a tool_use block and the user turn a tool_result", func() {
-				msgs := raw["messages"].([]any)
+				msgs := as[[]any](raw["messages"])
 				So(msgs, ShouldHaveLength, 3)
-				assistant := msgs[1].(map[string]any)
+				assistant := as[map[string]any](msgs[1])
 				So(assistant["role"], ShouldEqual, "assistant")
-				ablock := assistant["content"].([]any)[0].(map[string]any)
+				ablock := as[map[string]any](as[[]any](assistant["content"])[0])
 				So(ablock["type"], ShouldEqual, "tool_use")
 				So(ablock["id"], ShouldEqual, "tu_1")
-				result := msgs[2].(map[string]any)
+				result := as[map[string]any](msgs[2])
 				So(result["role"], ShouldEqual, "user")
-				rblock := result["content"].([]any)[0].(map[string]any)
+				rblock := as[map[string]any](as[[]any](result["content"])[0])
 				So(rblock["type"], ShouldEqual, "tool_result")
 				So(rblock["tool_use_id"], ShouldEqual, "tu_1")
 			})
@@ -194,7 +197,7 @@ func TestMultimodalContent(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &raw)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"content":[{"type":"text","text":"ok"}]}`)
 		}))
 		defer srv.Close()
@@ -209,12 +212,12 @@ func TestMultimodalContent(t *testing.T) {
 			So(err, ShouldBeNil)
 
 			Convey("Then the content is an array with a base64 image block", func() {
-				msgs := raw["messages"].([]any)
-				content := msgs[0].(map[string]any)["content"].([]any)
+				msgs := as[[]any](raw["messages"])
+				content := as[[]any](as[map[string]any](msgs[0])["content"])
 				So(content, ShouldHaveLength, 2)
-				img := content[1].(map[string]any)
+				img := as[map[string]any](content[1])
 				So(img["type"], ShouldEqual, "image")
-				src := img["source"].(map[string]any)
+				src := as[map[string]any](img["source"])
 				So(src["type"], ShouldEqual, "base64")
 				So(src["media_type"], ShouldEqual, "image/jpeg")
 			})
@@ -225,7 +228,7 @@ func TestMultimodalContent(t *testing.T) {
 func TestStreamToolsText(t *testing.T) {
 	Convey("Given a Messages stream emitting only text_delta events", t, func() {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("content-type", "text/event-stream")
+			w.Header().Set("Content-Type", "text/event-stream")
 			fl, _ := w.(http.Flusher)
 			emit := func(s string) {
 				_, _ = io.WriteString(w, "data: "+s+"\n\n")
@@ -235,8 +238,7 @@ func TestStreamToolsText(t *testing.T) {
 			}
 			emit(`{"type":"content_block_start","index":0,"content_block":{"type":"text"}}`)
 			for _, tok := range []string{`{"to`, `tal":`, `5}`} {
-				enc, _ := json.Marshal(tok)
-				emit(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":` + string(enc) + `}}`)
+				emit(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":` + strconv.Quote(tok) + `}}`)
 			}
 			emit(`{"type":"message_stop"}`)
 		}))
@@ -247,15 +249,15 @@ func TestStreamToolsText(t *testing.T) {
 		Convey("When StreamTools is drained then Reply called", func() {
 			ts, err := c.StreamTools(context.Background(), []promptr.Message{{Role: "user", Content: "hi"}}, nil)
 			So(err, ShouldBeNil)
-			var got string
+			var got strings.Builder
 			for tok := range ts.Deltas {
-				got += tok
+				got.WriteString(tok)
 			}
 			reply, rerr := ts.Reply()
 			So(rerr, ShouldBeNil)
 
 			Convey("Then deltas reassemble and Reply carries the text, no calls", func() {
-				So(got, ShouldEqual, `{"total":5}`)
+				So(got.String(), ShouldEqual, `{"total":5}`)
 				So(reply.Calls, ShouldBeEmpty)
 				So(reply.Text, ShouldEqual, `{"total":5}`)
 			})
@@ -271,7 +273,7 @@ func TestStreamToolsCalls(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			gotStream, _ = body["stream"].(bool)
 			_, gotTools = body["tools"]
-			w.Header().Set("content-type", "text/event-stream")
+			w.Header().Set("Content-Type", "text/event-stream")
 			fl, _ := w.(http.Flusher)
 			emit := func(s string) {
 				_, _ = io.WriteString(w, "data: "+s+"\n\n")

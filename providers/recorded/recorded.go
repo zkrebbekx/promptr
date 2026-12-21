@@ -21,9 +21,11 @@ package recorded
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -55,6 +57,14 @@ type Provider struct {
 	lastReply    int
 }
 
+// The errors that New and Complete return. Test for them with errors.Is.
+var (
+	// ErrNoInteractions means that the cassette has no interaction.
+	ErrNoInteractions = errors.New("recorded: cassette has no interactions")
+	// ErrNoMatch means that no unused interaction matches the request.
+	ErrNoMatch = errors.New("recorded: no remaining interaction matches request")
+)
+
 // New builds a Provider from cassette JSON.
 func New(data []byte) (*Provider, error) {
 	var c cassette
@@ -62,7 +72,7 @@ func New(data []byte) (*Provider, error) {
 		return nil, fmt.Errorf("recorded: parse cassette: %w", err)
 	}
 	if len(c.Interactions) == 0 {
-		return nil, fmt.Errorf("recorded: cassette has no interactions")
+		return nil, ErrNoInteractions
 	}
 	return &Provider{
 		interactions: c.Interactions,
@@ -72,7 +82,7 @@ func New(data []byte) (*Provider, error) {
 
 // Load builds a Provider from a cassette file.
 func Load(path string) (*Provider, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return nil, fmt.Errorf("recorded: %w", err)
 	}
@@ -107,12 +117,12 @@ func (p *Provider) Complete(_ context.Context, messages []promptr.Message) (stri
 		p.lastReply = in.ReplyTokens
 		return in.Reply, nil
 	}
-	return "", fmt.Errorf("recorded: no remaining interaction matches request")
+	return "", ErrNoMatch
 }
 
 // LastUsage reports the token counts of the last replayed interaction (zero when
 // the cassette did not specify them). It satisfies promptr.UsageReporter.
-func (p *Provider) LastUsage() (int, int) {
+func (p *Provider) LastUsage() (prompt, reply int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.lastPrompt, p.lastReply

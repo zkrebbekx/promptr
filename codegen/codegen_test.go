@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
+
 	"github.com/zkrebbekx/promptr/dsl"
 )
 
@@ -32,7 +33,7 @@ function ExtractTicket(text: string) -> Ticket {
 }
 `
 
-func generate(_ *testing.T, source string) string {
+func mustGenerate(_ *testing.T, source string) string {
 	f, err := dsl.Parse(source)
 	So(err, ShouldBeNil)
 	out, err := Generate("tickets", f)
@@ -42,7 +43,7 @@ func generate(_ *testing.T, source string) string {
 
 func TestGenerate(t *testing.T) {
 	Convey("Given a .promptr file with an enum, class and function", t, func() {
-		code := generate(t, src)
+		code := mustGenerate(t, src)
 
 		Convey("Then the output is valid, parseable Go", func() {
 			_, err := parser.ParseFile(token.NewFileSet(), "gen.go", code, parser.AllErrors)
@@ -95,7 +96,7 @@ func TestGenerate(t *testing.T) {
 
 func TestGenerateTypesOnlyOmitsRuntimeImports(t *testing.T) {
 	Convey("Given a file with only a class (no functions)", t, func() {
-		code := generate(t, "class Point { x int y int }")
+		code := mustGenerate(t, "class Point { x int y int }")
 
 		Convey("Then no context/promptr import is emitted (would be unused)", func() {
 			So(code, ShouldNotContainSubstring, "import")
@@ -106,7 +107,7 @@ func TestGenerateTypesOnlyOmitsRuntimeImports(t *testing.T) {
 
 func TestGenerateScalarReturn(t *testing.T) {
 	Convey("Given a function returning a bare scalar", t, func() {
-		code := generate(t, `function YesNo(q: string) -> bool {
+		code := mustGenerate(t, `function YesNo(q: string) -> bool {
 		  client C
 		  prompt #"Answer yes or no. {{ ctx.output_schema }} Q: {{ q }}"#
 		}`)
@@ -120,7 +121,7 @@ func TestGenerateScalarReturn(t *testing.T) {
 
 func TestGenerateClientPolicies(t *testing.T) {
 	Convey("Given clients composed with fallback and retry", t, func() {
-		code := generate(t, `
+		code := mustGenerate(t, `
 client Fast { provider "openai" model "gpt-4o-mini" }
 client Smart { provider "anthropic" model "claude-opus-4-8" }
 client Reliable {
@@ -146,7 +147,7 @@ client Reliable {
 
 func TestGenerateUnions(t *testing.T) {
 	Convey("Given named + inline unions over classes", t, func() {
-		code := generate(t, `
+		code := mustGenerate(t, `
 class Search { query string }
 class Escalate { reason string }
 union Action = Search | Escalate
@@ -179,7 +180,7 @@ function Route(msg: string) -> Action {
 
 func TestGenerateInlineUnionReturn(t *testing.T) {
 	Convey("Given an inline union return type", t, func() {
-		code := generate(t, `
+		code := mustGenerate(t, `
 class Reply { text string }
 class Handoff { team string }
 function Triage(q: string) -> Reply | Handoff {
@@ -197,7 +198,7 @@ function Triage(q: string) -> Reply | Handoff {
 
 func TestGenerateMapAndAttrs(t *testing.T) {
 	Convey("Given a map field and @description/@alias attributes", t, func() {
-		code := generate(t, `
+		code := mustGenerate(t, `
 class Profile {
   scores map<string, int>
   name   string @description("full legal name") @alias("full_name")
@@ -220,7 +221,7 @@ class Profile {
 
 func TestGenerateTools(t *testing.T) {
 	Convey("Given a tool-using function", t, func() {
-		code := generate(t, `
+		code := mustGenerate(t, `
 class Weather { city string  high_c int }
 class Plan { summary string }
 
@@ -262,7 +263,7 @@ function MakePlan(goal: string) -> Plan {
 
 func TestGenerateSubAgent(t *testing.T) {
 	Convey("Given a function that delegates to another function as a sub-agent", t, func() {
-		code := generate(t, `
+		code := mustGenerate(t, `
 class Research { summary string }
 class Brief { topic string }
 
@@ -305,7 +306,7 @@ function WriteBrief(request: string) -> Brief {
 	})
 
 	Convey("Given a sub-agent with no declared description", t, func() {
-		code := generate(t, `
+		code := mustGenerate(t, `
 class Research { summary string }
 class Brief { topic string }
 
@@ -328,7 +329,7 @@ function WriteBrief(request: string) -> Brief {
 
 func TestGenerateStreamAndMultimodal(t *testing.T) {
 	Convey("Given a streaming function with an image param", t, func() {
-		code := generate(t, `
+		code := mustGenerate(t, `
 class Caption { text string }
 function Describe(photo: image, hint: string) -> stream Caption {
   client C

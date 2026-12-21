@@ -23,7 +23,7 @@ func ExtractUnion[I any](ctx context.Context, p Provider, prompt string, opts Op
 	var zero I
 	msgs := make([]Message, 0, 4)
 	if opts.System != "" {
-		msgs = append(msgs, Message{Role: "system", Content: opts.System})
+		msgs = append(msgs, Message{Role: roleSystem, Content: opts.System})
 	}
 	msgs = append(msgs, opts.userMessage(prompt))
 
@@ -39,8 +39,8 @@ func ExtractUnion[I any](ctx context.Context, p Provider, prompt string, opts Op
 		}
 		lastErr = perr
 		msgs = append(msgs,
-			Message{Role: "assistant", Content: raw},
-			Message{Role: "user", Content: "That reply could not be parsed (" + perr.Error() + "). Reply again with only the valid value, no commentary."},
+			Message{Role: roleAssistant, Content: raw},
+			Message{Role: roleUser, Content: "That reply could not be parsed (" + perr.Error() + "). Reply again with only the valid value, no commentary."},
 		)
 	}
 	return zero, lastErr

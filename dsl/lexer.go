@@ -75,53 +75,50 @@ func (l *lexer) next() token {
 	case c == '-' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '>':
 		l.pos += 2
 		return token{tArrow, "->", start, line}
-	case c == '{':
+	}
+	if k, ok := punctKind(c); ok {
 		l.pos++
-		return token{tLBrace, "{", start, line}
-	case c == '}':
-		l.pos++
-		return token{tRBrace, "}", start, line}
-	case c == '(':
-		l.pos++
-		return token{tLParen, "(", start, line}
-	case c == ')':
-		l.pos++
-		return token{tRParen, ")", start, line}
-	case c == '[':
-		l.pos++
-		return token{tLBracket, "[", start, line}
-	case c == ']':
-		l.pos++
-		return token{tRBracket, "]", start, line}
-	case c == ':':
-		l.pos++
-		return token{tColon, ":", start, line}
-	case c == '?':
-		l.pos++
-		return token{tQuestion, "?", start, line}
-	case c == ',':
-		l.pos++
-		return token{tComma, ",", start, line}
-	case c == '<':
-		l.pos++
-		return token{tLess, "<", start, line}
-	case c == '>':
-		l.pos++
-		return token{tGreater, ">", start, line}
-	case c == '|':
-		l.pos++
-		return token{tPipe, "|", start, line}
-	case c == '=':
-		l.pos++
-		return token{tEquals, "=", start, line}
-	case c == '@':
-		l.pos++
-		return token{tAt, "@", start, line}
+		return token{k, l.src[start:l.pos], start, line}
 	}
 	// Unknown byte — skip it and continue, so a stray character can't wedge
 	// the lexer.
 	l.pos++
 	return l.next()
+}
+
+// punctKind returns the token kind of a one-byte punctuation token.
+func punctKind(c byte) (tokenKind, bool) {
+	switch c {
+	case '{':
+		return tLBrace, true
+	case '}':
+		return tRBrace, true
+	case '(':
+		return tLParen, true
+	case ')':
+		return tRParen, true
+	case '[':
+		return tLBracket, true
+	case ']':
+		return tRBracket, true
+	case ':':
+		return tColon, true
+	case '?':
+		return tQuestion, true
+	case ',':
+		return tComma, true
+	case '<':
+		return tLess, true
+	case '>':
+		return tGreater, true
+	case '|':
+		return tPipe, true
+	case '=':
+		return tEquals, true
+	case '@':
+		return tAt, true
+	}
+	return tEOF, false
 }
 
 func (l *lexer) skipTrivia() {

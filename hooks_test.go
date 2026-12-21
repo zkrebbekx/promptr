@@ -2,6 +2,7 @@ package promptr
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -75,20 +76,20 @@ func TestWithHooksFiresOnEveryPath(t *testing.T) {
 		})
 
 		Convey("When the stream is drained, the after fires with the full text", func() {
-			ch, err := wrapped.(StreamProvider).Stream(context.Background(), nil)
+			ch, err := as[StreamProvider](wrapped).Stream(context.Background(), nil)
 			So(err, ShouldBeNil)
-			var got string
+			var got strings.Builder
 			for tok := range ch {
-				got += tok
+				got.WriteString(tok)
 			}
-			So(got, ShouldEqual, "Hello")
+			So(got.String(), ShouldEqual, "Hello")
 			So(rec.before, ShouldResemble, []CallKind{KindStream})
 			So(rec.after, ShouldHaveLength, 1)
 			So(rec.after[0].Text, ShouldEqual, "Hello")
 		})
 
 		Convey("When CompleteTools runs, the tools path fires with the calls", func() {
-			reply, err := wrapped.(ToolProvider).CompleteTools(context.Background(), nil, nil)
+			reply, err := as[ToolProvider](wrapped).CompleteTools(context.Background(), nil, nil)
 			So(err, ShouldBeNil)
 			So(reply.Calls, ShouldHaveLength, 1)
 			So(rec.before, ShouldResemble, []CallKind{KindTools})
@@ -125,13 +126,13 @@ func TestCollectorHookCapturesAllPaths(t *testing.T) {
 
 		Convey("When all three call kinds run", func() {
 			_, _ = wrapped.Complete(context.Background(), nil)
-			ch, _ := wrapped.(StreamProvider).Stream(context.Background(), nil)
-			var streamed string
+			ch, _ := as[StreamProvider](wrapped).Stream(context.Background(), nil)
+			var streamed strings.Builder
 			for tok := range ch {
-				streamed += tok
+				streamed.WriteString(tok)
 			}
-			So(streamed, ShouldEqual, "ab")
-			_, _ = wrapped.(ToolProvider).CompleteTools(context.Background(), nil, nil)
+			So(streamed.String(), ShouldEqual, "ab")
+			_, _ = as[ToolProvider](wrapped).CompleteTools(context.Background(), nil, nil)
 
 			Convey("Then the collector recorded a call for each", func() {
 				So(col.Stats().Calls, ShouldEqual, 3)

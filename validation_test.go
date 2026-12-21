@@ -2,7 +2,6 @@ package promptr
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -38,9 +37,9 @@ func TestExtractValidateDrivesRepair(t *testing.T) {
 			`{"name":"alice","age":30}`,
 		}}
 		opts := Options{Attempts: 2, Validate: func(v any) error {
-			a := v.(account)
+			a := as[account](v)
 			if len(a.Name) < 3 {
-				return errors.New("name too short")
+				return errNameTooShort
 			}
 			return nil
 		}}
@@ -61,7 +60,7 @@ func TestExtractValidateDrivesRepair(t *testing.T) {
 
 	Convey("Given a Validate that never passes", t, func() {
 		p := &scriptedP{replies: []string{`{"name":"x","age":1}`}}
-		opts := Options{Attempts: 2, Validate: func(any) error { return errors.New("nope") }}
+		opts := Options{Attempts: 2, Validate: func(any) error { return errNope }}
 
 		Convey("When Extract exhausts its attempts", func() {
 			_, err := Extract[account](context.Background(), p, "go", opts)
@@ -81,7 +80,7 @@ func TestExtractCheckIsAdvisory(t *testing.T) {
 		Convey("When OnCheck is set", func() {
 			var seen error
 			opts := Options{
-				Check:   func(any) error { return errors.New("too young") },
+				Check:   func(any) error { return errTooYoung },
 				OnCheck: func(e error) { seen = e },
 			}
 			got, err := Extract[account](context.Background(), p, "go", opts)
@@ -97,7 +96,7 @@ func TestExtractCheckIsAdvisory(t *testing.T) {
 
 		Convey("When OnCheck is nil", func() {
 			called := false
-			opts := Options{Check: func(any) error { called = true; return errors.New("x") }}
+			opts := Options{Check: func(any) error { called = true; return errX }}
 			_, err := Extract[account](context.Background(), p, "go", opts)
 
 			Convey("Then Check is not even invoked", func() {

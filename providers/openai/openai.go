@@ -9,22 +9,24 @@
 package openai
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/zkrebbekx/promptr"
+	"github.com/zkrebbekx/promptr/internal/wire"
+	"github.com/zkrebbekx/promptr/internal/xerr"
 )
 
 const (
 	defaultBaseURL = "https://api.openai.com"
+	provider       = "openai"
+	keyType        = "type"
+	typeFunction   = "function"
 )
 
 // Client implements promptr.Provider against a Chat Completions endpoint. Build
@@ -78,12 +80,14 @@ type apiToolFunction struct {
 // apiToolCall is a function call the model requested (response) or that we echo
 // back (request) on the assistant turn.
 type apiToolCall struct {
-	ID       string `json:"id"`
-	Type     string `json:"type"` // "function"
-	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-	} `json:"function"`
+	ID       string          `json:"id"`
+	Type     string          `json:"type"` // "function"
+	Function apiFunctionCall `json:"function"`
+}
+
+type apiFunctionCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
 // buildMessages maps promptr messages to the API shape: a content array for
@@ -116,9 +120,9 @@ func toAPITools(defs []promptr.ToolDef) []apiTool {
 		fn := apiToolFunction{
 			Name:        d.Name,
 			Description: d.Description,
-			Parameters:  map[string]any{"type": "object", "description": d.Params},
+			Parameters:  map[string]any{keyType: "object", "description": d.Params},
 		}
-		out[i] = apiTool{Type: "function", Function: fn}
+		out[i] = apiTool{Type: typeFunction, Function: fn}
 	}
 	return out
 }
@@ -126,7 +130,7 @@ func toAPITools(defs []promptr.ToolDef) []apiTool {
 func toAPIToolCalls(calls []promptr.ToolCall) []apiToolCall {
 	out := make([]apiToolCall, len(calls))
 	for i, c := range calls {
-		tc := apiToolCall{ID: c.ID, Type: "function"}
+		tc := apiToolCall{ID: c.ID, Type: typeFunction}
 		tc.Function.Name = c.Name
 		tc.Function.Arguments = c.Arguments
 		out[i] = tc
@@ -137,14 +141,14 @@ func toAPIToolCalls(calls []promptr.ToolCall) []apiToolCall {
 func contentParts(parts []promptr.Part) []map[string]any {
 	out := make([]map[string]any, 0, len(parts))
 	for _, p := range parts {
-		switch p.Kind {
-		case promptr.PartImage:
+		// Text, and each kind that this endpoint cannot carry, go as text.
+		if p.Kind == promptr.PartImage {
 			out = append(out, map[string]any{
-				"type":      "image_url",
+				keyType:     "image_url",
 				"image_url": map[string]any{"url": imageURL(p)},
 			})
-		default: // text (and any kind this endpoint can't carry) → text
-			out = append(out, map[string]any{"type": "text", "text": p.Text})
+		} else {
+			out = append(out, map[string]any{keyType: "text", "text": p.Text})
 		}
 	}
 	return out
@@ -163,107 +167,42 @@ func imageURL(p promptr.Part) string {
 }
 
 type respBody struct {
-	Choices []struct {
-		Message struct {
-			Content   string        `json:"content"`
-			ToolCalls []apiToolCall `json:"tool_calls"`
-		} `json:"message"`
-	} `json:"choices"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
+	Choices []respChoice `json:"choices"`
+	Error   *apiError    `json:"error"`
+}
+
+type respChoice struct {
+	Message respMessage `json:"message"`
+}
+
+type respMessage struct {
+	Content   string        `json:"content"`
+	ToolCalls []apiToolCall `json:"tool_calls"`
+}
+
+type apiError struct {
+	Message string `json:"message"`
 }
 
 // Complete sends the conversation to /v1/chat/completions and returns the text
 // of the first choice. OpenAI takes system/user/assistant roles directly, so
 // promptr's messages map across unchanged.
 func (c *Client) Complete(ctx context.Context, messages []promptr.Message) (string, error) {
-	if c.APIKey == "" {
-		return "", fmt.Errorf("openai: empty API key")
-	}
-	body := reqBody{Model: c.Model, Messages: buildMessages(messages)}
-
-	buf, err := json.Marshal(body)
+	msg, err := c.call(ctx, &reqBody{Model: c.Model, Messages: buildMessages(messages)})
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/v1/chat/completions", bytes.NewReader(buf))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("authorization", "Bearer "+c.APIKey)
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", err
-	}
-
-	var out respBody
-	if jerr := json.Unmarshal(raw, &out); jerr != nil {
-		return "", fmt.Errorf("openai: decode response (%s): %w", resp.Status, jerr)
-	}
-	if resp.StatusCode != http.StatusOK {
-		if out.Error != nil {
-			return "", fmt.Errorf("openai: %s: %s", resp.Status, out.Error.Message)
-		}
-		return "", fmt.Errorf("openai: %s", resp.Status)
-	}
-	if len(out.Choices) == 0 {
-		return "", fmt.Errorf("openai: response had no choices")
-	}
-	return out.Choices[0].Message.Content, nil
+	return msg.Content, nil
 }
 
 // CompleteTools sends the conversation plus the available tools and returns
 // either the model's final text or the tool calls it wants run. It implements
 // promptr.ToolProvider; the agent loop in the runtime drives the dispatch.
 func (c *Client) CompleteTools(ctx context.Context, messages []promptr.Message, tools []promptr.ToolDef) (promptr.Reply, error) {
-	if c.APIKey == "" {
-		return promptr.Reply{}, fmt.Errorf("openai: empty API key")
-	}
-	body := reqBody{Model: c.Model, Messages: buildMessages(messages), Tools: toAPITools(tools)}
-	buf, err := json.Marshal(body)
+	msg, err := c.call(ctx, &reqBody{Model: c.Model, Messages: buildMessages(messages), Tools: toAPITools(tools)})
 	if err != nil {
 		return promptr.Reply{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/v1/chat/completions", bytes.NewReader(buf))
-	if err != nil {
-		return promptr.Reply{}, err
-	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("authorization", "Bearer "+c.APIKey)
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return promptr.Reply{}, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return promptr.Reply{}, err
-	}
-
-	var out respBody
-	if jerr := json.Unmarshal(raw, &out); jerr != nil {
-		return promptr.Reply{}, fmt.Errorf("openai: decode response (%s): %w", resp.Status, jerr)
-	}
-	if resp.StatusCode != http.StatusOK {
-		if out.Error != nil {
-			return promptr.Reply{}, fmt.Errorf("openai: %s: %s", resp.Status, out.Error.Message)
-		}
-		return promptr.Reply{}, fmt.Errorf("openai: %s", resp.Status)
-	}
-	if len(out.Choices) == 0 {
-		return promptr.Reply{}, fmt.Errorf("openai: response had no choices")
-	}
-
-	msg := out.Choices[0].Message
 	if len(msg.ToolCalls) > 0 {
 		calls := make([]promptr.ToolCall, len(msg.ToolCalls))
 		for i, tc := range msg.ToolCalls {
@@ -278,19 +217,32 @@ func (c *Client) CompleteTools(ctx context.Context, messages []promptr.Message, 
 // arrive incrementally too: each carries an index, the id/name on its first
 // fragment, and a slice of the arguments JSON string to be concatenated by index.
 type streamChunk struct {
-	Choices []struct {
-		Delta struct {
-			Content   string `json:"content"`
-			ToolCalls []struct {
-				Index    int    `json:"index"`
-				ID       string `json:"id"`
-				Function struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
-		} `json:"delta"`
-	} `json:"choices"`
+	Choices []streamChoice `json:"choices"`
+}
+
+type streamChoice struct {
+	Delta streamDelta `json:"delta"`
+}
+
+type streamDelta struct {
+	Content   string            `json:"content"`
+	ToolCalls []streamToolDelta `json:"tool_calls"`
+}
+
+type streamToolDelta struct {
+	Index    int             `json:"index"`
+	ID       string          `json:"id"`
+	Function apiFunctionCall `json:"function"`
+}
+
+// delta decodes one event. It returns false for an event that is not a
+// chunk with a choice.
+func delta(data []byte) (streamDelta, bool) {
+	var ch streamChunk
+	if json.Unmarshal(data, &ch) != nil || len(ch.Choices) == 0 {
+		return streamDelta{}, false
+	}
+	return ch.Choices[0].Delta, true
 }
 
 // Stream sends the conversation with stream:true and yields each token delta as
@@ -298,68 +250,14 @@ type streamChunk struct {
 // promptr.StreamProvider. The channel closes when the model emits [DONE] or the
 // response ends.
 func (c *Client) Stream(ctx context.Context, messages []promptr.Message) (<-chan string, error) {
-	if c.APIKey == "" {
-		return nil, fmt.Errorf("openai: empty API key")
-	}
-	body := reqBody{Model: c.Model, Messages: buildMessages(messages), Stream: true}
-	buf, err := json.Marshal(body)
+	body, err := c.openStream(ctx, &reqBody{Model: c.Model, Messages: buildMessages(messages)})
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/v1/chat/completions", bytes.NewReader(buf))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("authorization", "Bearer "+c.APIKey)
-	req.Header.Set("accept", "text/event-stream")
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("openai: %s: %s", resp.Status, strings.TrimSpace(string(raw)))
-	}
-
-	out := make(chan string)
-	go func() {
-		defer close(out)
-		defer func() { _ = resp.Body.Close() }()
-		sc := bufio.NewScanner(resp.Body)
-		sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			data, ok := strings.CutPrefix(line, "data:")
-			if !ok {
-				continue
-			}
-			data = strings.TrimSpace(data)
-			if data == "[DONE]" {
-				return
-			}
-			var ch streamChunk
-			if json.Unmarshal([]byte(data), &ch) != nil || len(ch.Choices) == 0 {
-				continue
-			}
-			if delta := ch.Choices[0].Delta.Content; delta != "" {
-				select {
-				case out <- delta:
-				case <-ctx.Done():
-					return
-				}
-			}
-		}
-	}()
-	return out, nil
-}
-
-// toolAccum accumulates one streamed tool call across its argument fragments.
-type toolAccum struct {
-	id, name string
-	args     strings.Builder
+	return wire.TextStream(ctx, body, func(data []byte) (string, bool) {
+		d, _ := delta(data)
+		return d.Content, true
+	}), nil
 }
 
 // StreamTools sends the conversation plus the available tools with stream:true
@@ -369,97 +267,71 @@ type toolAccum struct {
 // stream the final answer of a tool-using agent loop. The text channel must be
 // fully drained before Reply is called (cancel ctx to abandon early).
 func (c *Client) StreamTools(ctx context.Context, messages []promptr.Message, tools []promptr.ToolDef) (promptr.ToolStream, error) {
+	body, err := c.openStream(ctx, &reqBody{Model: c.Model, Messages: buildMessages(messages), Tools: toAPITools(tools)})
+	if err != nil {
+		return promptr.ToolStream{}, err
+	}
+	return wire.ToolStream(ctx, body, func(t *wire.Turn, data []byte) bool {
+		d, ok := delta(data)
+		if !ok {
+			return true
+		}
+		if !t.Text(d.Content) {
+			return false
+		}
+		for _, tc := range d.ToolCalls {
+			t.Call(tc.Index, tc.ID, tc.Function.Name)
+			t.Args(tc.Index, tc.Function.Arguments)
+		}
+		return true
+	}), nil
+}
+
+// request returns the request that sends body to /v1/chat/completions.
+func (c *Client) request(body *reqBody) (*wire.Request, error) {
 	if c.APIKey == "" {
-		return promptr.ToolStream{}, fmt.Errorf("openai: empty API key")
+		return nil, xerr.New(promptr.ErrNoAPIKey, "openai: empty API key")
 	}
-	body := reqBody{Model: c.Model, Messages: buildMessages(messages), Tools: toAPITools(tools), Stream: true}
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return promptr.ToolStream{}, err
+	header := http.Header{}
+	header.Set("Authorization", "Bearer "+c.APIKey)
+	if body.Stream {
+		header.Set("Accept", "text/event-stream")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/v1/chat/completions", bytes.NewReader(buf))
-	if err != nil {
-		return promptr.ToolStream{}, err
-	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("authorization", "Bearer "+c.APIKey)
-	req.Header.Set("accept", "text/event-stream")
+	return &wire.Request{Provider: provider, Client: c.httpClient(), URL: c.baseURL() + "/v1/chat/completions", Header: header, Body: body}, nil
+}
 
-	resp, err := c.httpClient().Do(req)
+// call sends body and returns the message of the first choice.
+func (c *Client) call(ctx context.Context, body *reqBody) (respMessage, error) {
+	req, err := c.request(body)
 	if err != nil {
-		return promptr.ToolStream{}, err
+		return respMessage{}, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
-		return promptr.ToolStream{}, fmt.Errorf("openai: %s: %s", resp.Status, strings.TrimSpace(string(raw)))
+	var out respBody
+	st, err := req.Call(ctx, wire.MaxBody, &out)
+	if err != nil {
+		return respMessage{}, err
 	}
-
-	deltas := make(chan string)
-	var text strings.Builder
-	var order []int
-	byIndex := map[int]*toolAccum{}
-	done := make(chan struct{})
-
-	go func() {
-		defer close(deltas)
-		defer close(done)
-		defer func() { _ = resp.Body.Close() }()
-		sc := bufio.NewScanner(resp.Body)
-		sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-		for sc.Scan() {
-			data, ok := strings.CutPrefix(strings.TrimSpace(sc.Text()), "data:")
-			if !ok {
-				continue
-			}
-			data = strings.TrimSpace(data)
-			if data == "[DONE]" {
-				return
-			}
-			var ch streamChunk
-			if json.Unmarshal([]byte(data), &ch) != nil || len(ch.Choices) == 0 {
-				continue
-			}
-			d := ch.Choices[0].Delta
-			if d.Content != "" {
-				text.WriteString(d.Content)
-				select {
-				case deltas <- d.Content:
-				case <-ctx.Done():
-					return
-				}
-			}
-			for _, tc := range d.ToolCalls {
-				acc, seen := byIndex[tc.Index]
-				if !seen {
-					acc = &toolAccum{}
-					byIndex[tc.Index] = acc
-					order = append(order, tc.Index)
-				}
-				if tc.ID != "" {
-					acc.id = tc.ID
-				}
-				if tc.Function.Name != "" {
-					acc.name = tc.Function.Name
-				}
-				acc.args.WriteString(tc.Function.Arguments)
-			}
+	if st.Code != http.StatusOK {
+		msg := ""
+		if out.Error != nil {
+			msg = out.Error.Message
 		}
-	}()
-
-	reply := func() (promptr.Reply, error) {
-		<-done
-		if len(order) > 0 {
-			calls := make([]promptr.ToolCall, 0, len(order))
-			for _, idx := range order {
-				acc := byIndex[idx]
-				calls = append(calls, promptr.ToolCall{ID: acc.id, Name: acc.name, Arguments: acc.args.String()})
-			}
-			return promptr.Reply{Calls: calls}, nil
-		}
-		return promptr.Reply{Text: text.String()}, nil
+		return respMessage{}, req.Error(st, msg)
 	}
-	return promptr.ToolStream{Deltas: deltas, Reply: reply}, nil
+	if len(out.Choices) == 0 {
+		return respMessage{}, xerr.New(promptr.ErrEmptyResponse, "openai: response had no choices")
+	}
+	return out.Choices[0].Message, nil
+}
+
+// openStream sends body with stream:true and returns the event stream.
+func (c *Client) openStream(ctx context.Context, body *reqBody) (io.ReadCloser, error) {
+	body.Stream = true
+	req, err := c.request(body)
+	if err != nil {
+		return nil, err
+	}
+	return req.Stream(ctx)
 }
 
 func (c *Client) baseURL() string {
@@ -477,10 +349,7 @@ func (c *Client) httpClient() *http.Client {
 }
 
 func trimSlash(s string) string {
-	for len(s) > 0 && s[len(s)-1] == '/' {
-		s = s[:len(s)-1]
-	}
-	return s
+	return strings.TrimRight(s, "/")
 }
 
 // static assertions: Client satisfies all four runtime contracts.

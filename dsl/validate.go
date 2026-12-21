@@ -1,8 +1,9 @@
 package dsl
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 )
 
 // Diagnostic is a semantic problem found in a parsed File: a human-readable
@@ -35,7 +36,7 @@ func Validate(f *File) []Diagnostic {
 	v.checkFuncs(f)
 	v.checkTests(f)
 
-	sort.SliceStable(v.diags, func(i, j int) bool { return v.diags[i].Line < v.diags[j].Line })
+	slices.SortStableFunc(v.diags, func(a, b Diagnostic) int { return cmp.Compare(a.Line, b.Line) })
 	return v.diags
 }
 
@@ -81,7 +82,8 @@ func (v *validator) collect(f *File) {
 	for _, d := range f.Tools {
 		mark(v.tools, d.Name, d.Line, "tool")
 	}
-	for _, d := range f.Funcs {
+	for i := range f.Funcs {
+		d := &f.Funcs[i]
 		mark(v.funcs, d.Name, d.Line, "function")
 	}
 }
@@ -111,7 +113,7 @@ func (v *validator) checkUnions(f *File) {
 
 func (v *validator) checkClients(f *File) {
 	for _, c := range f.Clients {
-		refs := append(append([]string{}, c.Policy.Fallback...), c.Policy.RoundRobin...)
+		refs := slices.Concat(c.Policy.Fallback, c.Policy.RoundRobin)
 		for _, ref := range refs {
 			if !v.clients[ref] {
 				v.addf(c.Line, "client %q references unknown client %q", c.Name, ref)
@@ -121,7 +123,8 @@ func (v *validator) checkClients(f *File) {
 }
 
 func (v *validator) checkFuncs(f *File) {
-	for _, fn := range f.Funcs {
+	for i := range f.Funcs {
+		fn := &f.Funcs[i]
 		if fn.Client != "" && !v.clients[fn.Client] {
 			v.addf(fn.Line, "function %q uses unknown client %q", fn.Name, fn.Client)
 		}
@@ -153,7 +156,7 @@ func (v *validator) checkFuncs(f *File) {
 // it must not stream, must take no binary part params (their JSON args can't be
 // coerced into a Part), and must not itself need handlers — i.e. its own tools
 // list must be pure sub-agents, never a Go-backed `tool`.
-func (v *validator) checkSubAgent(f *File, parent FuncDecl, ref string) {
+func (v *validator) checkSubAgent(f *File, parent *FuncDecl, ref string) {
 	if ref == parent.Name {
 		v.addf(parent.Line, "function %q cannot delegate to itself as a sub-agent", parent.Name)
 		return
@@ -182,37 +185,55 @@ func (v *validator) checkSubAgent(f *File, parent FuncDecl, ref string) {
 // checkDelegationCycles reports a cycle in the function→sub-agent delegation
 // graph, which would otherwise generate mutually-recursive, non-terminating Go.
 func (v *validator) checkDelegationCycles(f *File) {
-	state := map[string]int{} // 0 unvisited, 1 on-stack, 2 done
-	var walk func(name string) bool
-	walk = func(name string) bool {
-		state[name] = 1
-		fn, ok := funcByName(f, name)
-		if ok {
-			for _, ref := range fn.Tools {
-				if !v.funcs[ref] {
-					continue // only function refs form delegation edges
-				}
-				switch state[ref] {
-				case 1:
-					v.addf(fn.Line, "sub-agent delegation cycle through function %q", ref)
+	w := cycleWalker{v: v, f: f, state: map[string]visit{}}
+	for i := range f.Funcs {
+		fn := &f.Funcs[i]
+		if w.state[fn.Name] == unvisited && w.walk(fn.Name) {
+			return
+		}
+	}
+}
+
+// visit is the depth-first search state of a function.
+type visit int
+
+const (
+	unvisited visit = iota
+	onStack
+	done
+)
+
+// cycleWalker finds a cycle in the delegation graph with a depth-first
+// search.
+type cycleWalker struct {
+	v     *validator
+	f     *File
+	state map[string]visit
+}
+
+// walk visits the function name and the functions that it delegates to. It
+// reports the first cycle that it finds and returns true.
+func (w *cycleWalker) walk(name string) bool {
+	w.state[name] = onStack
+	if fn, ok := funcByName(w.f, name); ok {
+		for _, ref := range fn.Tools {
+			if !w.v.funcs[ref] {
+				continue // only function refs form delegation edges
+			}
+			switch w.state[ref] {
+			case onStack:
+				w.v.addf(fn.Line, "sub-agent delegation cycle through function %q", ref)
+				return true
+			case unvisited:
+				if w.walk(ref) {
 					return true
-				case 0:
-					if walk(ref) {
-						return true
-					}
 				}
-			}
-		}
-		state[name] = 2
-		return false
-	}
-	for _, fn := range f.Funcs {
-		if state[fn.Name] == 0 {
-			if walk(fn.Name) {
-				return
+			case done:
 			}
 		}
 	}
+	w.state[name] = done
+	return false
 }
 
 // checkTypeRef warns on a named type that resolves to nothing (not a primitive,
@@ -240,34 +261,45 @@ func (v *validator) checkTests(f *File) {
 			v.addf(t.Line, "test %q references unknown function %q", t.Name, t.Func)
 			continue
 		}
-		// A generated Go test invokes the function directly, so the target must be
-		// a plain (non-streaming, non-tool) function with no binary-part params.
-		switch {
-		case fn.Stream:
-			v.addf(t.Line, "test %q cannot target streaming function %q", t.Name, t.Func)
-		case len(fn.Tools) > 0:
-			v.addf(t.Line, "test %q cannot target tool-using function %q", t.Name, t.Func)
-		}
-		for _, pm := range fn.Params {
-			if isPartName(pm.Type.Name) {
-				v.addf(t.Line, "test %q cannot target %q: parameter %q is a binary part", t.Name, t.Func, pm.Name)
-			}
-		}
-		params := map[string]bool{}
-		for _, pm := range fn.Params {
-			params[pm.Name] = true
-		}
-		for arg := range t.Args {
-			if !params[arg] {
-				v.addf(t.Line, "test %q sets arg %q, not a parameter of %q", t.Name, arg, t.Func)
-			}
-		}
-		for _, pm := range fn.Params {
-			if _, set := t.Args[pm.Name]; !set {
-				v.addf(t.Line, "test %q is missing arg %q required by %q", t.Name, pm.Name, t.Func)
-			}
-		}
+		v.checkTestTarget(t, fn)
+		v.checkTestArgs(t, fn)
 		v.checkExpect(f, t, fn)
+	}
+}
+
+// checkTestTarget reports a test whose function a generated Go test cannot
+// call directly: the target must be a plain (non-streaming, non-tool)
+// function with no binary-part params.
+func (v *validator) checkTestTarget(t TestDecl, fn *FuncDecl) {
+	switch {
+	case fn.Stream:
+		v.addf(t.Line, "test %q cannot target streaming function %q", t.Name, t.Func)
+	case len(fn.Tools) > 0:
+		v.addf(t.Line, "test %q cannot target tool-using function %q", t.Name, t.Func)
+	}
+	for _, pm := range fn.Params {
+		if isPartName(pm.Type.Name) {
+			v.addf(t.Line, "test %q cannot target %q: parameter %q is a binary part", t.Name, t.Func, pm.Name)
+		}
+	}
+}
+
+// checkTestArgs reports each test arg that is not a parameter of fn, and each
+// parameter of fn that the test does not set.
+func (v *validator) checkTestArgs(t TestDecl, fn *FuncDecl) {
+	params := map[string]bool{}
+	for _, pm := range fn.Params {
+		params[pm.Name] = true
+	}
+	for arg := range t.Args {
+		if !params[arg] {
+			v.addf(t.Line, "test %q sets arg %q, not a parameter of %q", t.Name, arg, t.Func)
+		}
+	}
+	for _, pm := range fn.Params {
+		if _, set := t.Args[pm.Name]; !set {
+			v.addf(t.Line, "test %q is missing arg %q required by %q", t.Name, pm.Name, t.Func)
+		}
 	}
 }
 
@@ -275,7 +307,7 @@ func (v *validator) checkTests(f *File) {
 // be a class, each expected key a field of it, and each value compatible with
 // that field's (scalar or enum) type. List/map/union fields and non-class
 // returns are not assertable.
-func (v *validator) checkExpect(f *File, t TestDecl, fn FuncDecl) {
+func (v *validator) checkExpect(f *File, t TestDecl, fn *FuncDecl) {
 	if len(t.Expect) == 0 {
 		return
 	}
@@ -285,7 +317,8 @@ func (v *validator) checkExpect(f *File, t TestDecl, fn FuncDecl) {
 		return
 	}
 	fields := map[string]TypeRef{}
-	for _, fld := range cls.Fields {
+	for i := range cls.Fields {
+		fld := &cls.Fields[i]
 		fields[fld.Name] = fld.Type
 	}
 	for _, k := range t.ExpectKeys {
@@ -328,10 +361,8 @@ func enumHasMember(f *File, enum, member string) bool {
 		if e.Name != enum {
 			continue
 		}
-		for _, m := range e.Members {
-			if m == member {
-				return true
-			}
+		if slices.Contains(e.Members, member) {
+			return true
 		}
 	}
 	return false
@@ -395,13 +426,14 @@ func isFloatLit(s string) bool {
 	return digits > 0 && dots <= 1
 }
 
-func funcByName(f *File, name string) (FuncDecl, bool) {
-	for _, fn := range f.Funcs {
+func funcByName(f *File, name string) (*FuncDecl, bool) {
+	for i := range f.Funcs {
+		fn := &f.Funcs[i]
 		if fn.Name == name {
 			return fn, true
 		}
 	}
-	return FuncDecl{}, false
+	return nil, false
 }
 
 func isPrimitive(name string) bool {

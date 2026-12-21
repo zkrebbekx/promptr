@@ -16,7 +16,7 @@
 //
 //	type Ticket struct {
 //	    Title    string   `json:"title"`
-//	    Severity Severity `json:"severity"`
+//	    Severity `json:"severity"`
 //	    Tags     []string `json:"tags"`
 //	    DueDays  int      `json:"due_days"`
 //	}

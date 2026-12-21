@@ -92,20 +92,30 @@ type hookProvider struct {
 	hooks []Hook
 }
 
-func (h *hookProvider) before(ctx context.Context, info CallInfo) []AfterFunc {
-	afters := make([]AfterFunc, 0, len(h.hooks))
-	for _, hk := range h.hooks {
-		afters = append(afters, hk.BeforeCall(ctx, info))
-	}
-	return afters
-}
-
 func fireAfter(afters []AfterFunc, o Outcome) {
 	for _, a := range afters {
 		if a != nil {
 			a(o)
 		}
 	}
+}
+
+func (h *hookProvider) Complete(ctx context.Context, msgs []Message) (string, error) {
+	start := time.Now()
+	afters := h.before(ctx, CallInfo{Kind: KindComplete, Messages: msgs, Start: start})
+	reply, err := h.inner.Complete(ctx, msgs)
+	o := Outcome{Text: reply, Err: err, Duration: time.Since(start)}
+	h.fillUsage(&o, msgs, reply)
+	fireAfter(afters, o)
+	return reply, err
+}
+
+func (h *hookProvider) before(ctx context.Context, info CallInfo) []AfterFunc {
+	afters := make([]AfterFunc, 0, len(h.hooks))
+	for _, hk := range h.hooks {
+		afters = append(afters, hk.BeforeCall(ctx, info))
+	}
+	return afters
 }
 
 // fillUsage records exact token counts when the inner provider reports them, else
@@ -118,16 +128,6 @@ func (h *hookProvider) fillUsage(o *Outcome, msgs []Message, reply string) {
 		o.ReplyTokens = estimateChars(len(reply))
 		o.Estimated = true
 	}
-}
-
-func (h *hookProvider) Complete(ctx context.Context, msgs []Message) (string, error) {
-	start := time.Now()
-	afters := h.before(ctx, CallInfo{Kind: KindComplete, Messages: msgs, Start: start})
-	reply, err := h.inner.Complete(ctx, msgs)
-	o := Outcome{Text: reply, Err: err, Duration: time.Since(start)}
-	h.fillUsage(&o, msgs, reply)
-	fireAfter(afters, o)
-	return reply, err
 }
 
 func (h *hookProvider) stream(ctx context.Context, msgs []Message) (<-chan string, error) {

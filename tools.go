@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"sync"
+
+	"github.com/zkrebbekx/promptr/internal/xerr"
 )
 
 // ToolDef describes a tool offered to the model: its name, a one-line
@@ -68,79 +70,110 @@ func RunTools[T any](ctx context.Context, p Provider, prompt string, tools []Too
 	var zero T
 	tp, ok := p.(ToolProvider)
 	if !ok {
-		return zero, fmt.Errorf("promptr: provider %T does not support tool calls", p)
+		return zero, xerr.New(ErrUnsupported, "promptr: provider %T does not support tool calls", p)
 	}
 
-	defs := make([]ToolDef, len(tools))
-	byName := make(map[string]Tool, len(tools))
-	for i, t := range tools {
-		defs[i] = t.Def
-		byName[t.Def.Name] = t
-	}
-
-	msgs := make([]Message, 0, 8)
-	if opts.System != "" {
-		msgs = append(msgs, Message{Role: "system", Content: opts.System})
-	}
-	msgs = append(msgs, opts.userMessage(prompt))
-
+	l := newToolLoop(prompt, tools, &opts)
 	steps := opts.maxSteps()
 	var lastErr error
-	for step := 0; step < steps; step++ {
-		reply, err := tp.CompleteTools(ctx, msgs, defs)
+	for range steps {
+		reply, err := tp.CompleteTools(ctx, l.msgs, l.defs)
 		if err != nil {
 			return zero, err
 		}
-
-		if len(reply.Calls) == 0 {
-			v, repair, ferr := finalize[T](reply.Text, opts)
-			if ferr == nil {
-				return v, nil
-			}
-			lastErr = ferr
-			msgs = append(msgs,
-				Message{Role: "assistant", Content: reply.Text},
-				Message{Role: "user", Content: repair},
-			)
+		if len(reply.Calls) > 0 {
+			l.runCalls(ctx, reply.Calls)
 			continue
 		}
-
-		// Echo the assistant's tool-call turn, then append each tool's result so
-		// the model can use it on the next turn. Results keep request order even
-		// when dispatched concurrently.
-		msgs = append(msgs, Message{Role: "assistant", ToolCalls: reply.Calls})
-		results := runCalls(ctx, byName, reply.Calls, opts.ParallelTools)
-		for i, call := range reply.Calls {
-			msgs = append(msgs, Message{Role: "tool", ToolCallID: call.ID, Content: results[i]})
+		v, ferr := finalizeTurn[T](l, reply.Text, &opts)
+		if ferr == nil {
+			return v, nil
 		}
+		lastErr = ferr
 	}
-
-	if lastErr != nil {
-		return zero, lastErr
-	}
-	return zero, fmt.Errorf("promptr: tool loop did not converge within %d steps", steps)
+	return zero, notConverged(lastErr, steps)
 }
 
-// runCalls executes the tool calls of a single model turn and returns their
-// results in request order. When parallel is set and there is more than one call,
-// each runs in its own goroutine — the calls of one turn are independent, so a
-// model that requests several at once gets them dispatched concurrently. Each
-// goroutine writes only its own slot, so no result is shared between them.
-func runCalls(ctx context.Context, byName map[string]Tool, calls []ToolCall, parallel bool) []string {
-	results := make([]string, len(calls))
-	if !parallel || len(calls) <= 1 {
-		for i, call := range calls {
-			results[i] = dispatch(ctx, byName, call)
-		}
-		return results
+// toolLoop is the state of one run of the tool-calling agent loop.
+type toolLoop struct {
+	defs     []ToolDef
+	byName   map[string]Tool
+	msgs     []Message
+	parallel bool
+}
+
+// newToolLoop returns the state for a run that starts with the system and
+// user turns for prompt.
+func newToolLoop(prompt string, tools []Tool, opts *Options) *toolLoop {
+	l := &toolLoop{
+		defs:     make([]ToolDef, len(tools)),
+		byName:   make(map[string]Tool, len(tools)),
+		msgs:     make([]Message, 0, 8),
+		parallel: opts.ParallelTools,
 	}
-	var wg sync.WaitGroup
-	wg.Add(len(calls))
+	for i, t := range tools {
+		l.defs[i] = t.Def
+		l.byName[t.Def.Name] = t
+	}
+	if opts.System != "" {
+		l.msgs = append(l.msgs, Message{Role: roleSystem, Content: opts.System})
+	}
+	l.msgs = append(l.msgs, opts.userMessage(prompt))
+	return l
+}
+
+// finalizeTurn coerces the final text of a turn into T. When the text does
+// not coerce, it adds the text and the repair prompt to the conversation and
+// returns the parse error.
+func finalizeTurn[T any](l *toolLoop, text string, opts *Options) (T, error) {
+	v, repair, err := finalize[T](text, *opts)
+	if err != nil {
+		l.msgs = append(l.msgs,
+			Message{Role: roleAssistant, Content: text},
+			Message{Role: roleUser, Content: repair},
+		)
+	}
+	return v, err
+}
+
+// notConverged returns the error for a loop that used all of its steps: the
+// last parse error, or ErrNoConvergence when there was none.
+func notConverged(lastErr error, steps int) error {
+	if lastErr != nil {
+		return lastErr
+	}
+	return xerr.New(ErrNoConvergence, "promptr: tool loop did not converge within %d steps", steps)
+}
+
+// runCalls echoes the assistant's tool-call turn, runs the calls, and adds
+// each result as a tool turn, so the model can use the results on the next
+// turn. The results keep the request order, also when the calls run
+// concurrently.
+func (l *toolLoop) runCalls(ctx context.Context, calls []ToolCall) {
+	l.msgs = append(l.msgs, Message{Role: roleAssistant, ToolCalls: calls})
+	var results []string
+	if l.parallel && len(calls) > 1 {
+		results = runParallel(ctx, l.byName, calls)
+	} else {
+		results = make([]string, len(calls))
+		for i, call := range calls {
+			results[i] = dispatch(ctx, l.byName, call)
+		}
+	}
 	for i, call := range calls {
-		go func(i int, call ToolCall) {
-			defer wg.Done()
-			results[i] = dispatch(ctx, byName, call)
-		}(i, call)
+		l.msgs = append(l.msgs, Message{Role: roleTool, ToolCallID: call.ID, Content: results[i]})
+	}
+}
+
+// runParallel runs each tool call of one model turn in its own goroutine and
+// returns the results in request order. The calls of one turn are
+// independent. Each goroutine writes only its own slot, so no result is shared
+// between them.
+func runParallel(ctx context.Context, byName map[string]Tool, calls []ToolCall) []string {
+	results := make([]string, len(calls))
+	var wg sync.WaitGroup
+	for i, call := range calls {
+		wg.Go(func() { results[i] = dispatch(ctx, byName, call) })
 	}
 	wg.Wait()
 	return results

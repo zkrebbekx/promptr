@@ -1,6 +1,6 @@
 module github.com/zkrebbekx/promptr
 
-go 1.23
+go 1.26.0
 
 require (
 	github.com/smartystreets/goconvey v1.8.1

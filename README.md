@@ -398,6 +398,27 @@ ticket, err := ExtractTicket(ctx, provider, msg)
 `promptr.Retry`, `promptr.Fallback`, and `promptr.RoundRobin` are also usable
 directly — each is just a `Provider` that wraps other `Provider`s.
 
+### Errors
+
+Each provider returns the same kinds of error. Test for them with `errors.Is`
+and `errors.As`:
+
+| Error | Cause |
+| --- | --- |
+| `*promptr.APIError` | The model API replied with a status other than 200 OK. `StatusCode` and `Message` give the details. |
+| `promptr.ErrNoAPIKey` | The client has an empty API key. |
+| `promptr.ErrEmptyResponse` | The API replied with no choice or candidate. |
+| `promptr.ErrUnsupported` | The provider does not implement the call, for example tools. |
+| `promptr.ErrNoConvergence` | The tool loop used all of its steps without a final answer. |
+| `promptr.ErrNoProvider`, `promptr.ErrNoProviders` | A `Registry` has no provider for a client, or a policy has no providers. |
+
+```go
+var apiErr *promptr.APIError
+if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusTooManyRequests {
+	// back off and try again
+}
+```
+
 ## Observability
 
 A `Middleware` is just a `Provider`-to-`Provider` function, so you can wrap any
@@ -499,6 +520,8 @@ function.)
 
 ## Install
 
+promptr needs Go 1.26 or later.
+
 ```bash
 # library
 go get github.com/zkrebbekx/promptr
@@ -527,9 +550,29 @@ always reflects the latest release.
 make test     # go test ./...
 make race     # -race
 make fuzz     # fuzz the tolerant parser
-make lint
+make lint     # golangci-lint and the ast-grep rules
+make check    # every CI check that does not need the network
 go generate ./...   # regenerate examples
 ```
+
+CI fails on any lint finding. Fix the code. Add a `//nolint` or a configuration
+exception only with a written reason next to it.
+
+| Check | What it enforces |
+| --- | --- |
+| `golangci-lint` (`.golangci.yml`, pinned v2.16.0) | Correctness, security, style, modern Go, and complexity limits: gocognit 20, nestif 4, funlen 80 lines or 50 statements. No package-level variables except sentinel errors. |
+| `ast-grep` (`.ast-grep/rules`) | Tests use Given/When/Then `Convey` blocks, with no `t.Run` and no `time.Sleep`. Library code has no `panic`, `context.Background`, `log`, `os.Getenv`, or matching on error text. |
+| `go mod tidy -diff`, `gofmt -s -l`, `go vet`, `go fix -diff` | Each module is tidy, the code is formatted, and the modernizers have nothing to change. |
+
+The exceptions that stay, each with its reason next to it:
+
+- The CLI writes generated source files with mode 0644, because the editor,
+  the go tool and version control read them like other source files.
+- The generated `*.promptr_test.go` files use plain `testing`, so that a user
+  of promptr needs no goconvey. The Convey rule skips them.
+- exhaustive skips `reflect.Kind`. A switch over it handles the few kinds that
+  apply and sends the rest to `default`.
+- `cmd/` and `examples/` are programs: they may print and exit.
 
 ## License
 

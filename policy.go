@@ -2,9 +2,10 @@ package promptr
 
 import (
 	"context"
-	"fmt"
 	"sync/atomic"
 	"time"
+
+	"github.com/zkrebbekx/promptr/internal/xerr"
 )
 
 // Registry maps the client names declared in a .promptr file to live Providers
@@ -25,7 +26,7 @@ func (r Registry) Get(name string) Provider {
 type errProvider struct{ name string }
 
 func (e errProvider) Complete(context.Context, []Message) (string, error) {
-	return "", fmt.Errorf("promptr: no provider registered for client %q", e.name)
+	return "", xerr.New(ErrNoProvider, "promptr: no provider registered for client %q", e.name)
 }
 
 // retryProvider re-attempts the wrapped provider on error.
@@ -78,7 +79,7 @@ func Fallback(providers ...Provider) Provider {
 
 func (f fallbackProvider) Complete(ctx context.Context, msgs []Message) (string, error) {
 	if len(f.providers) == 0 {
-		return "", fmt.Errorf("promptr: Fallback has no providers")
+		return "", xerr.New(ErrNoProviders, "promptr: Fallback has no providers")
 	}
 	var lastErr error
 	for _, p := range f.providers {
@@ -109,8 +110,8 @@ func RoundRobin(providers ...Provider) Provider {
 
 func (r *roundRobinProvider) Complete(ctx context.Context, msgs []Message) (string, error) {
 	if len(r.providers) == 0 {
-		return "", fmt.Errorf("promptr: RoundRobin has no providers")
+		return "", xerr.New(ErrNoProviders, "promptr: RoundRobin has no providers")
 	}
 	i := r.n.Add(1) - 1
-	return r.providers[int(i%uint64(len(r.providers)))].Complete(ctx, msgs)
+	return r.providers[i%uint64(len(r.providers))].Complete(ctx, msgs)
 }

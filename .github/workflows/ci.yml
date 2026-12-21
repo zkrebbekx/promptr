@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        go: ["1.25", "1.26"]
+        go: ["1.26", "1.27"]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -33,7 +33,35 @@ jobs:
         run: go test -race -timeout 60s ./...
 
   lint:
-    name: lint
+    name: lint (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { module: ".", goos: "", goarch: "", label: "." }
+          - { module: "playground", goos: js, goarch: wasm, label: "playground js/wasm" }
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: "1.27"
+          cache: true
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@82606bf257cbaff209d206a39f5134f0cfbfd2ee # v9
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        with:
+          # Pinned, so a new linter release cannot fail a build that did not
+          # change. Bump it on purpose and fix what it finds.
+          version: v2.16.0
+          working-directory: ${{ matrix.module }}
+
+  hygiene:
+    name: tidy, fmt, vet, fix
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -41,9 +69,40 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
-          go-version: "1.25"
+          go-version: "1.27"
           cache: true
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@82606bf257cbaff209d206a39f5134f0cfbfd2ee # v9
+      # Each step fails when it would change a file, and prints the change.
+      - name: go.mod and go.sum are tidy
+        run: |
+          go mod tidy -diff
+          (cd playground && go mod tidy -diff)
+      - name: Code is gofmt-formatted
+        run: |
+          unformatted=$(gofmt -s -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Run gofmt -s -w on:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: |
+          go vet ./...
+          (cd playground && GOOS=js GOARCH=wasm go vet ./...)
+      - name: go fix (modernizers) has nothing to change
+        run: |
+          go fix -diff ./...
+          (cd playground && GOOS=js GOARCH=wasm go fix -diff ./...)
+
+  ast-grep:
+    name: ast-grep rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          version: latest
+          persist-credentials: false
+      - name: Install ast-grep
+        run: npm install --global @ast-grep/cli@0.51.4
+      - name: Test the rules against their examples
+        run: ast-grep test --skip-snapshot-tests
+      - name: Scan the code
+        run: ast-grep scan

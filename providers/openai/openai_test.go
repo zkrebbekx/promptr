@@ -3,12 +3,16 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
+
 	"github.com/zkrebbekx/promptr"
 )
 
@@ -18,11 +22,11 @@ func TestComplete(t *testing.T) {
 		var gotAuth string
 		var gotPath string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gotAuth = r.Header.Get("authorization")
+			gotAuth = r.Header.Get("Authorization")
 			gotPath = r.URL.Path
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &gotReq)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"hi there"}}]}`)
 		}))
 		defer srv.Close()
@@ -68,6 +72,39 @@ func TestComplete(t *testing.T) {
 			So(err.Error(), ShouldContainSubstring, "401")
 			So(err.Error(), ShouldContainSubstring, "bad key")
 		})
+
+		Convey("When Complete is called, the error is a *promptr.APIError", func() {
+			_, err := c.Complete(context.Background(), []promptr.Message{{Role: "user", Content: "hi"}})
+			var apiErr *promptr.APIError
+			So(errors.As(err, &apiErr), ShouldBeTrue)
+			So(apiErr.Provider, ShouldEqual, "openai")
+			So(apiErr.StatusCode, ShouldEqual, http.StatusUnauthorized)
+			So(apiErr.Message, ShouldEqual, "bad key")
+			So(err.Error(), ShouldEqual, "openai: 401 Unauthorized: bad key")
+		})
+
+		Convey("When Stream is called, the error is a *promptr.APIError with the body as message", func() {
+			_, err := c.Stream(context.Background(), []promptr.Message{{Role: "user", Content: "hi"}})
+			var apiErr *promptr.APIError
+			So(errors.As(err, &apiErr), ShouldBeTrue)
+			So(apiErr.StatusCode, ShouldEqual, http.StatusUnauthorized)
+			So(apiErr.Message, ShouldEqual, `{"error":{"message":"bad key"}}`)
+		})
+	})
+
+	Convey("Given a server that replies 200 OK with no choices", t, func() {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"choices":[]}`)
+		}))
+		defer srv.Close()
+		c := New("sk-test", "m")
+		c.BaseURL = srv.URL
+
+		Convey("When Complete is called, the error is ErrEmptyResponse", func() {
+			_, err := c.Complete(context.Background(), nil)
+			So(errors.Is(err, promptr.ErrEmptyResponse), ShouldBeTrue)
+			So(err.Error(), ShouldEqual, "openai: response had no choices")
+		})
 	})
 
 	Convey("Given a client with no API key", t, func() {
@@ -76,6 +113,7 @@ func TestComplete(t *testing.T) {
 			_, err := c.Complete(context.Background(), nil)
 			So(err, ShouldNotBeNil)
 			So(err.Error(), ShouldContainSubstring, "empty API key")
+			So(errors.Is(err, promptr.ErrNoAPIKey), ShouldBeTrue)
 		})
 	})
 }
@@ -86,7 +124,7 @@ func TestBuildMessagesMultimodal(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &raw)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
 		}))
 		defer srv.Close()
@@ -101,13 +139,13 @@ func TestBuildMessagesMultimodal(t *testing.T) {
 			So(err, ShouldBeNil)
 
 			Convey("Then the content is an array with a text and an image_url part", func() {
-				msgs := raw["messages"].([]any)
-				content := msgs[0].(map[string]any)["content"].([]any)
+				msgs := as[[]any](raw["messages"])
+				content := as[[]any](as[map[string]any](msgs[0])["content"])
 				So(content, ShouldHaveLength, 2)
-				So(content[0].(map[string]any)["type"], ShouldEqual, "text")
-				img := content[1].(map[string]any)
+				So(as[map[string]any](content[0])["type"], ShouldEqual, "text")
+				img := as[map[string]any](content[1])
 				So(img["type"], ShouldEqual, "image_url")
-				url := img["image_url"].(map[string]any)["url"].(string)
+				url := as[string](as[map[string]any](img["image_url"])["url"])
 				So(url, ShouldStartWith, "data:image/png;base64,")
 			})
 		})
@@ -120,7 +158,7 @@ func TestCompleteTools(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &gotReq)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"choices":[{"message":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"GetWeather","arguments":"{\"city\":\"Oslo\"}"}}]}}]}`)
 		}))
 		defer srv.Close()
@@ -156,7 +194,7 @@ func TestCompleteTools(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(body, &raw)
-			w.Header().Set("content-type", "application/json")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"done"}}]}`)
 		}))
 		defer srv.Close()
@@ -173,11 +211,11 @@ func TestCompleteTools(t *testing.T) {
 			So(reply.Text, ShouldEqual, "done")
 
 			Convey("Then the wire messages carry tool_calls and tool_call_id", func() {
-				msgs := raw["messages"].([]any)
+				msgs := as[[]any](raw["messages"])
 				So(msgs, ShouldHaveLength, 3)
-				assistant := msgs[1].(map[string]any)
+				assistant := as[map[string]any](msgs[1])
 				So(assistant["tool_calls"], ShouldNotBeNil)
-				toolMsg := msgs[2].(map[string]any)
+				toolMsg := as[map[string]any](msgs[2])
 				So(toolMsg["tool_call_id"], ShouldEqual, "call_1")
 				So(toolMsg["role"], ShouldEqual, "tool")
 			})
@@ -188,7 +226,7 @@ func TestCompleteTools(t *testing.T) {
 func TestStream(t *testing.T) {
 	Convey("Given a server emitting SSE deltas", t, func() {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("content-type", "text/event-stream")
+			w.Header().Set("Content-Type", "text/event-stream")
 			fl, _ := w.(http.Flusher)
 			for _, tok := range []string{"Hel", "lo", " world"} {
 				_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"`+tok+`"}}]}`+"\n\n")
@@ -205,11 +243,11 @@ func TestStream(t *testing.T) {
 		Convey("When Stream is consumed, the deltas arrive in order and the channel closes", func() {
 			ch, err := c.Stream(context.Background(), []promptr.Message{{Role: "user", Content: "hi"}})
 			So(err, ShouldBeNil)
-			var got string
+			var got strings.Builder
 			for tok := range ch {
-				got += tok
+				got.WriteString(tok)
 			}
-			So(got, ShouldEqual, "Hello world")
+			So(got.String(), ShouldEqual, "Hello world")
 		})
 	})
 }
@@ -217,11 +255,10 @@ func TestStream(t *testing.T) {
 func TestStreamToolsText(t *testing.T) {
 	Convey("Given a streaming server that emits only text deltas", t, func() {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("content-type", "text/event-stream")
+			w.Header().Set("Content-Type", "text/event-stream")
 			fl, _ := w.(http.Flusher)
 			for _, tok := range []string{`{"to`, `tal":`, `5}`} {
-				enc, _ := json.Marshal(tok)
-				_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":`+string(enc)+`}}]}`+"\n\n")
+				_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":`+strconv.Quote(tok)+`}}]}`+"\n\n")
 				if fl != nil {
 					fl.Flush()
 				}
@@ -235,15 +272,15 @@ func TestStreamToolsText(t *testing.T) {
 		Convey("When StreamTools is drained then Reply called", func() {
 			ts, err := c.StreamTools(context.Background(), []promptr.Message{{Role: "user", Content: "hi"}}, nil)
 			So(err, ShouldBeNil)
-			var got string
+			var got strings.Builder
 			for tok := range ts.Deltas {
-				got += tok
+				got.WriteString(tok)
 			}
 			reply, rerr := ts.Reply()
 			So(rerr, ShouldBeNil)
 
 			Convey("Then deltas reassemble and Reply carries the full text, no calls", func() {
-				So(got, ShouldEqual, `{"total":5}`)
+				So(got.String(), ShouldEqual, `{"total":5}`)
 				So(reply.Calls, ShouldBeEmpty)
 				So(reply.Text, ShouldEqual, `{"total":5}`)
 			})
@@ -259,7 +296,7 @@ func TestStreamToolsCalls(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			gotStream, _ = body["stream"].(bool)
 			_, gotTools = body["tools"]
-			w.Header().Set("content-type", "text/event-stream")
+			w.Header().Set("Content-Type", "text/event-stream")
 			fl, _ := w.(http.Flusher)
 			frames := []string{
 				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"add","arguments":"{\"a\":"}}]}}]}`,
